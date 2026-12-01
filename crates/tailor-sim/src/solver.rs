@@ -295,9 +295,9 @@ fn sign0(v: f32) -> f32 {
 
 // ------------------------------------------------------------------------------------------------ vertex job
 fn vertex_pass(a: &mut SolverArrays, p: &StepParams, body: &BodyField, bt: f32, h: f32, finish: bool, predict: bool, use_bound: bool) {
-    let SolverArrays { x, v, x_prev, normals, w, friction, thickness, damping, drag, plane, xq, bound, .. } = a;
-    let (normals, w, friction, thickness, damping, drag, plane, xq, bound) =
-        (&*normals, &*w, &*friction, &*thickness, &*damping, &*drag, &*plane, &*xq, &*bound);
+    let SolverArrays { x, v, x_prev, normals, w, friction, thickness, damping, drag, plane, xq, bound, body_vel, .. } = a;
+    let (normals, w, friction, thickness, damping, drag, plane, xq, bound, body_vel) =
+        (&*normals, &*w, &*friction, &*thickness, &*damping, &*drag, &*plane, &*xq, &*bound, &*body_vel);
     x.par_iter_mut().zip(v.par_iter_mut()).zip(x_prev.par_iter_mut()).enumerate().for_each(|(i, ((xi_ref, vi_ref), xpi_ref))| {
         let wi = w[i];
         if finish {
@@ -320,7 +320,9 @@ fn vertex_pass(a: &mut SolverArrays, p: &StepParams, body: &BodyField, bt: f32, 
                 let sd = sd0 - thickness[i] - p.collision_margin;
                 if sd < 0.0 {
                     pos -= nrm * sd;
-                    let dx = pos - *xpi_ref;
+                    // slip relative to the body surface (a moving body carries the cloth by friction)
+                    let carry = if body_vel.is_empty() { Vec3::ZERO } else { body_vel[i] * h };
+                    let dx = pos - *xpi_ref - carry;
                     let dxt = dx - nrm * dx.dot(nrm);
                     let lt = dxt.length();
                     let pen = -sd;

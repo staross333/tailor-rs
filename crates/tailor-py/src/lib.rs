@@ -1000,6 +1000,16 @@ impl PySimulation {
         self.sim.set_positions(&p).map_err(verr)
     }
 
+    /// Velocity (N,3) m/s of the body surface under each particle (friction relative to a moving body); None = static.
+    #[pyo3(signature = (vel=None))]
+    fn set_body_velocity(&mut self, vel: Option<PyArrayLike2<'_, f32, AllowTypeChange>>) -> PyResult<()> {
+        let v = match vel {
+            Some(a) => positions_from(&a)?,
+            None => Vec::new(),
+        };
+        self.sim.set_body_velocity(&v).map_err(verr)
+    }
+
     /// Animated body: collide against `a` blended into `b` while the next frame advances the blend from `t0` to `t1`.
     /// `b = None`: static body `a`.
     #[pyo3(signature = (a, b=None, t0=0.0, t1=0.0))]

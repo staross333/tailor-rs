@@ -35,6 +35,7 @@ GET /api/sdf/..:   uint32 header_len, JSON {"nx","ny","nz","origin":[x,y,z],"cel
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import os
 import platform
@@ -713,29 +714,39 @@ def make_simulation(req: GarmentsReq, params: Optional[dict] = None):
     return sim, {**meta, "floor_y": floor_y, "particles": sim.n_particles, "spacing": req.spacing}
 
 
-def cloth_deviation(job: str, x0: np.ndarray, frames: list, mats: np.ndarray) -> np.ndarray:
-    """How far each cloth particle moves away from where plain skinning would put it: the particle copies the skin
-    weights of its nearest body vertex (rest pose = the drape the recording started from; rest skinning matrices are
-    the identity) and is posed with the clip's matrices. Returns the max over the recorded frames (metres, (N,))."""
-    pkg = get_entry(job)["pkg"]
-    body = pkg["verts"].astype(np.float32)
+def nearest_vertex(pts: np.ndarray, verts: np.ndarray) -> np.ndarray:
+    """Index of the nearest vertex of `verts` for each point (chunked brute force, fine for ~12k x 18k)."""
+    pts = np.asarray(pts, np.float32)
+    verts = np.asarray(verts, np.float32)
+    near = np.empty(len(pts), dtype=np.int64)
+    v2 = (verts * verts).sum(1)
+    for s in range(0, len(pts), 1024):
+        near[s:s + 1024] = (v2[None, :] - 2.0 * (pts[s:s + 1024] @ verts.T)).argmin(1)
+    return near
+
+
+def cloth_deviation(job: str, frames: list, mats: np.ndarray) -> np.ndarray:
+    """How far each cloth particle moves away from where plain skinning would put it during the clip. Reference = the
+    first recorded clip frame (after the lead-in from the rest A-pose, which is a pose change, not cloth motion): each
+    particle copies the skin weights of its nearest body vertex there and follows mats[f] @ inv(mats[0]).
+    Returns the max over the recorded frames (metres, (N,))."""
+    ent = get_entry(job)
+    pkg = ent["pkg"]
+    body = np.asarray(ent["body"].pose(mats[0]), dtype=np.float32)
     W = pkg["weights"].astype(np.float32)                       # (V, J)
-    n = len(x0)
-    near = np.empty(n, dtype=np.int64)
-    b2 = (body * body).sum(1)
-    for s in range(0, n, 1024):                                 # nearest body vertex, chunked
-        a = x0[s:s + 1024]
-        d = b2[None, :] - 2.0 * (a @ body.T)
-        near[s:s + 1024] = d.argmin(1)
-    w = W[near]                                                 # (N, J)
+    n = len(frames[0]) // 16                                   # pos (3 f32) + strain (1 f32) per particle
+    x0 = np.frombuffer(frames[0], dtype="<f4", count=n * 3).reshape(n, 3)
+    inv0 = np.linalg.inv(mats[0].astype(np.float64))           # (J, 4, 4)
+    w = W[nearest_vertex(x0, body)]                             # (N, J)
     xh = np.concatenate([x0, np.ones((n, 1), np.float32)], 1)    # (N, 4)
     dev = np.zeros(n, np.float32)
     for f, fb in enumerate(frames):
         if f >= len(mats):
             break
         act = np.frombuffer(fb, dtype="<f4", count=n * 3).reshape(n, 3)
-        m = mats[f][:, :3, :].astype(np.float32)                # (J, 3, 4), column vectors
-        pred = np.einsum("nj,jab,nb->na", w, m, xh, optimize=True)
+        rel = (mats[f].astype(np.float64) @ inv0)[:, :3, :].astype(np.float32).reshape(-1, 12)  # (J, 12) rows of 3x4
+        mv = (w @ rel).reshape(n, 3, 4)                         # blended matrix per particle (LBS)
+        pred = (mv * xh[:, None, :]).sum(-1)
         dev = np.maximum(dev, np.linalg.norm(act - pred, axis=1))
     return dev
 
@@ -752,7 +763,9 @@ class SimWorker(threading.Thread):
         import queue
         self._queue = queue
         self.cmds = queue.Queue()
-        self.msgs = []                  # JSON messages for the client (list append/swap is atomic enough under the GIL)
+        # JSON messages for the client: one deque for the whole session (append / popleft are thread-safe). Never swap it
+        # for a new object: `self.msgs.append(<slow expression>)` binds the old object before the argument is built.
+        self.msgs = collections.deque()
         self.latest = None              # (seq, bytes)
         self._seq = 0
         self.sim = None
@@ -771,8 +784,12 @@ class SimWorker(threading.Thread):
         self.cmds.put({"cmd": "_stop"})
 
     def drain(self) -> list:
-        out, self.msgs = self.msgs, []
-        return out
+        out = []
+        while True:
+            try:
+                out.append(self.msgs.popleft())
+            except IndexError:
+                return out
 
     # ---- worker thread
     def _publish(self):
@@ -875,8 +892,13 @@ class SimWorker(threading.Thread):
         t0 = time.perf_counter()
         body = get_entry(self.job)["body"]
         if r["sdf"] is None:
-            r["sdf"] = body.bake_sdf(self._key_pose(0), self.REC_CELL, 0.05)
-        nxt = body.bake_sdf(self._key_pose(r["k"] + 1), self.REC_CELL, 0.05)
+            r["pose"] = self._key_pose(0)
+            r["sdf"] = body.bake_sdf(r["pose"], self.REC_CELL, 0.05)
+            r["near"] = nearest_vertex(r["x0"], r["pose"])      # body vertex under each particle (carry by friction)
+        pose = self._key_pose(r["k"] + 1)
+        nxt = body.bake_sdf(pose, self.REC_CELL, 0.05)
+        self.sim.set_body_velocity(((pose - r["pose"]) * r["fps"])[r["near"]].astype(np.float32))
+        r["pose"] = pose
         bake_ms = (time.perf_counter() - t0) * 1000
         sub = max(1, round(60 / r["fps"]))
         for i in range(sub):
@@ -901,12 +923,12 @@ class SimWorker(threading.Thread):
         self._stats()                                   # end of the clip (against the posed body)
         # back to the rest-pose body and the drape the recording started from, for live simulation
         self.sim.set_body(get_entry(self.job)["sdf8"])
+        self.sim.set_body_velocity(None)
         self.sim.set_positions(r["x0"])
         self.msgs.append({"type": "rec", "state": "stopped" if stopped else "done", "frames": len(r["frames"]),
                           "seconds": time.perf_counter() - r["t0"]})
         if r["frames"]:
-            print(f"[rec] deviation over {len(r['frames'])} frames...", flush=True)
-            dev = cloth_deviation(self.job, r["x0"], r["frames"], get_clip(self.job, r["clip"], r["in_place"])["mats"])
+            dev = cloth_deviation(self.job, r["frames"], get_clip(self.job, r["clip"], r["in_place"])["mats"])
             r["dev"] = dev
             self.msgs.append({"type": "deviation", "dev_cm": np.round(dev * 100, 2).tolist(),
                               "under_1cm": float((dev < 0.01).mean()), "under_2cm": float((dev < 0.02).mean()),
@@ -971,7 +993,12 @@ async def ws_sim(ws: WebSocket):
         seq = 0
         while True:
             for m in worker.drain():
-                await ws.send_text(json.dumps(m))
+                try:
+                    txt = json.dumps(m)
+                except (TypeError, ValueError) as e:            # never let one bad message kill the stream
+                    print(f"[ws] unserialisable {m.get('type')} message: {e}", flush=True)
+                    txt = json.dumps({"type": "error", "message": f"server: {m.get('type')}: {e}"})
+                await ws.send_text(txt)
             fr = worker.latest
             if fr is not None and fr[0] != seq:
                 seq = fr[0]

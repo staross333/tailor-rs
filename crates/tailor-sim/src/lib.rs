@@ -324,6 +324,19 @@ impl Simulation {
         self.refresh_normals();
     }
 
+    /// Put the cloth at `x` at rest (no velocity), keeping the phase (e.g. back to the drape after a recording).
+    pub fn set_positions(&mut self, x: &[Vec3]) -> Result<(), String> {
+        if x.len() != self.arr.n {
+            return Err(format!("{} positions for {} particles", x.len(), self.arr.n));
+        }
+        self.arr.x.copy_from_slice(x);
+        self.arr.x_prev.copy_from_slice(x);
+        self.arr.xq.copy_from_slice(x);
+        self.arr.v.iter_mut().for_each(|v| *v = Vec3::ZERO);
+        self.refresh_normals();
+        Ok(())
+    }
+
     pub fn positions(&self) -> &[Vec3] {
         &self.arr.x
     }
@@ -345,6 +358,16 @@ impl Simulation {
         self.sdf = a;
         self.sdf_next = b;
         self.body_t = (t0, t1);
+    }
+
+    /// Velocity of the body surface under each particle (m/s), for friction relative to a moving body. Empty = static.
+    pub fn set_body_velocity(&mut self, v: &[Vec3]) -> Result<(), String> {
+        if !v.is_empty() && v.len() != self.arr.n {
+            return Err(format!("{} body velocities for {} particles", v.len(), self.arr.n));
+        }
+        self.arr.body_vel.clear();
+        self.arr.body_vel.extend_from_slice(v);
+        Ok(())
     }
 
     pub fn seam_pairs(&self) -> &[[u32; 2]] {

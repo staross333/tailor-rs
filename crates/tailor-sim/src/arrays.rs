@@ -103,6 +103,9 @@ pub struct SolverArrays {
     /// distance (float bits, positive floats order like their bits) to the nearest foreign point, per triangle
     pub d_tri: Vec<AtomicU32>,
     pub xq: Vec<Vec3>,
+    /// velocity of the body surface under each particle (animated body; empty = static body): friction acts relative
+    /// to it, so a moving body carries the cloth resting on it
+    pub body_vel: Vec<Vec3>,
     pub bound: Vec<f32>,
     pub impulse: Vec<Vec3>,
     pub corner_w: Vec<Vec4>,
@@ -437,6 +440,7 @@ impl SolverArrays {
             d_point: vec![0.0; n],
             d_tri: (0..nt.max(1)).map(|_| AtomicU32::new(0)).collect(),
             xq: inp.x.clone(),
+            body_vel: Vec::new(),
             bound: vec![0.0; n],
             impulse: vec![Vec3::ZERO; n * k],
             corner_w: vec![Vec4::ZERO; n * k],

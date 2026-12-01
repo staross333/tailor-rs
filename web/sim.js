@@ -28,11 +28,12 @@ function buttons() {
 }
 
 // ---------- M5: cloth recording over a clip ----------
-const R = { active: false, clip: '', inPlace: false, frames: 0, done: false };
+const R = { active: false, clip: '', inPlace: false, frames: 0, done: false, dev: null, devOn: false };
 
 function onRec(m) {
   if (m.state === 'start') {
-    Object.assign(R, { active: true, clip: m.clip, inPlace: m.in_place, frames: 0, done: false });
+    Object.assign(R, { active: true, clip: m.clip, inPlace: m.in_place, frames: 0, done: false, dev: null });
+    $('rec-dev-info').textContent = '';
     $('rec-info').textContent = `recording ${m.clip}: ${m.lead} lead-in keys + ${m.frames} frames` +
       (m.phase !== 'live' ? ` (warning: drape phase is "${m.phase}", not live yet)` : '');
   } else if (m.state === 'progress') {
@@ -88,7 +89,8 @@ function onMessage(ev) {
     const pos = new Float32Array(ev.data, 8, n * 3);
     S.lastFrame = frame;
     S.view.setPositions(pos);
-    if (S.strainOn) S.view.setStrain(new Float32Array(ev.data, 8 + n * 12, n));
+    if (R.devOn && R.dev && R.dev.length === n) S.view.setStrain(R.dev);
+    else if (S.strainOn) S.view.setStrain(new Float32Array(ev.data, 8 + n * 12, n));
     S.recvN++;
     const now = performance.now();
     if (now - S.recvT0 > 1000) { S.fps = S.recvN / ((now - S.recvT0) / 1000); S.recvN = 0; S.recvT0 = now; showStats(); }
@@ -109,6 +111,12 @@ function onMessage(ev) {
     syncSliders(m.params);
   } else if (m.type === 'rec') {
     onRec(m);
+  } else if (m.type === 'deviation') {
+    // shown through the strain colour ramp (blue 0 - green 3% - red 15%): 1 cm of motion = 3%, so green = 1 cm, red >= 5 cm
+    R.dev = Float32Array.from(m.dev_cm, (d) => d * 0.03);
+    $('rec-dev-info').textContent = `motion vs skinning (max over the recording): ${(m.under_1cm * 100).toFixed(0)}% of the cloth ` +
+      `stays within 1 cm (skinnable), ${(m.under_2cm * 100).toFixed(0)}% within 2 cm; median ${m.p50_cm.toFixed(1)} cm, max ${m.max_cm.toFixed(1)} cm`;
+    $('rec-dev').disabled = false;
   } else if (m.type === 'error') {
     setInfo('error: ' + m.message);
     S.running = false;
@@ -179,6 +187,10 @@ export const Sim = {
       send({ cmd: 'record', clip: $('clip').value, in_place: $('inplace').checked, seconds: +$('rec-sec').value });
     };
     $('rec-stop').onclick = () => send({ cmd: 'rec_stop' });
+    $('rec-dev').onchange = () => {
+      R.devOn = $('rec-dev').checked;
+      if (R.devOn && R.dev) S.view.setStrain(R.dev); else if (!S.strainOn) S.view.setStrain(null);
+    };
     $('clip').addEventListener('change', buttons);
     buttons();
     checkUnity();

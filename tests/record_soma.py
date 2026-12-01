@@ -44,6 +44,10 @@ async def main():
             if d["type"] == "error":
                 print("ERROR", d)
                 return
+            if d["type"] == "stats":
+                s = d
+                print(f"stats: strain avg {s['avg_strain'] * 100:.2f}% p95 {s['p95_strain'] * 100:.1f}% max {s['max_strain'] * 100:.0f}% "
+                      f"gap {s['max_seam_gap_cm']:.2f} cm pen {s['penetration']} ({s['penetration_frac'] * 100:.2f}%) fast {s['fast']}")
             if d["type"] != "rec":
                 continue
             if d["state"] == "progress" and (d["key"] % 10 == 0):
@@ -54,13 +58,15 @@ async def main():
             if d["state"] in ("done", "stopped"):
                 print(d)
                 break
-        # stats after the clip (stats message follows rec done)
         while True:
             m = await ws.recv()
-            if isinstance(m, str) and json.loads(m)["type"] == "stats":
-                s = json.loads(m)
-                print(f"after clip: strain avg {s['avg_strain'] * 100:.2f}% p95 {s['p95_strain'] * 100:.1f}% max {s['max_strain'] * 100:.0f}% "
-                      f"gap {s['max_seam_gap_cm']:.2f} cm pen {s['penetration']} ({s['penetration_frac'] * 100:.2f}%) fast {s['fast']}")
+            if isinstance(m, str) and json.loads(m)["type"] == "error":
+                print("ERROR", m)
+                break
+            if isinstance(m, str) and json.loads(m)["type"] == "deviation":
+                d = json.loads(m)
+                d.pop("dev_cm")
+                print("deviation:", d)
                 break
 
 
