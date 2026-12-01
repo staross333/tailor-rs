@@ -352,4 +352,6 @@ export const Garments = {
   onMesh: null,
   /** The request of the last built + arranged mesh (what the simulation is initialised with), or null. */
   request() { return mesh.last ? mesh.last.req : null; },
+  /** The 2D pattern view (retopo.js draws its flat layout in it). */
+  patternView() { return view; },
 };

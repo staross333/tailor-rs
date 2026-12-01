@@ -561,6 +561,41 @@ impl PyGarmentSet {
         Ok(self.arrange_ms)
     }
 
+    /// Game topology (quad planes) of the patterns at `spacing_cm`, bound to this set's simulation meshes. The seam
+    /// directions come from the arranged positions when the set is arranged.
+    #[pyo3(signature = (spacing_cm=2.5))]
+    fn retopo(&self, py: Python<'_>, spacing_cm: f32) -> PyResult<PyRetopo> {
+        let t0 = std::time::Instant::now();
+        let gs = &self.gs;
+        let arranged = self.arranged;
+        let res: Result<(Vec<tailor_garment::QuadGarment>, Vec<tailor_garment::Binding>), String> = py.detach(|| {
+            let mut quads = Vec::new();
+            let mut binds = Vec::new();
+            let mut off = 0u32;
+            for g in gs {
+                let q = if arranged {
+                    let mut pl = tailor_garment::sim_placer(g);
+                    tailor_garment::build_quadplanes(&g.pattern, spacing_cm, Some(&mut pl))?
+                } else {
+                    tailor_garment::build_quadplanes(&g.pattern, spacing_cm, None)?
+                };
+                binds.push(tailor_garment::bind_retopo(&q, g, off));
+                off += g.pos.len() as u32;
+                quads.push(q);
+            }
+            Ok((quads, binds))
+        });
+        let (quads, binds) = res.map_err(verr)?;
+        Ok(PyRetopo {
+            ids: self.gs.iter().map(|g| g.id.clone()).collect(),
+            sim_vertices: self.gs.iter().map(|g| g.pos.len()).sum(),
+            gs: quads,
+            binds,
+            spacing: spacing_cm,
+            build_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
     /// (N,3) float32 positions of all garments, concatenated (flat pattern until `arrange` is called).
     fn positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let all: Vec<Vec3> = self.gs.iter().flat_map(|g| g.pos.iter().copied()).collect();
@@ -660,6 +695,199 @@ impl PyGarmentSet {
             "spacing_cm": self.spacing, "style": self.style, "build_ms": self.build_ms, "arrange_ms": self.arrange_ms,
             "arranged": self.arranged, "garments": gs,
         });
+        to_py(py, &v)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- M6: retopo
+
+/// Game topology (`QuadPlanes`) of a `GarmentSet`: quads made on the flat pattern pieces, bound to the triangles of the
+/// simulation mesh (`PatternLocator`) so that it follows any simulation positions (`pose`).
+#[pyclass(name = "Retopo")]
+struct PyRetopo {
+    gs: Vec<tailor_garment::QuadGarment>,
+    ids: Vec<String>,
+    binds: Vec<tailor_garment::Binding>,
+    spacing: f32,
+    sim_vertices: usize,
+    build_ms: f64,
+}
+
+impl PyRetopo {
+    /// (vertex, piece, quad, patch) offsets per garment
+    fn offsets(&self) -> Vec<(usize, usize, usize, usize)> {
+        let mut o = Vec::new();
+        let (mut v, mut p, mut q, mut pa) = (0, 0, 0, 0);
+        for g in &self.gs {
+            o.push((v, p, q, pa));
+            v += g.pat.len();
+            p += g.piece_names.len();
+            q += g.quads.len();
+            pa += g.patch_count;
+        }
+        o
+    }
+}
+
+fn arr2<'py, T: numpy::Element>(py: Python<'py>, data: Vec<T>, cols: usize) -> PyResult<Bound<'py, PyArray2<T>>> {
+    let n = data.len() / cols;
+    data.into_pyarray(py).reshape([n, cols]).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pymethods]
+impl PyRetopo {
+    #[getter]
+    fn vertex_count(&self) -> usize {
+        self.gs.iter().map(|g| g.pat.len()).sum()
+    }
+    #[getter]
+    fn quad_count(&self) -> usize {
+        self.gs.iter().map(|g| g.quads.len()).sum()
+    }
+    #[getter]
+    fn spacing_cm(&self) -> f32 {
+        self.spacing
+    }
+    #[getter]
+    fn build_ms(&self) -> f64 {
+        self.build_ms
+    }
+
+    /// (M,2) float32 pattern coordinates (cm) of the retopo vertices (all garments concatenated).
+    fn uv<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        arr2(py, self.gs.iter().flat_map(|g| g.pat.iter().flat_map(|v| [v.x, v.y])).collect(), 2)
+    }
+
+    /// (T,3) uint32 triangles (2 per quad, CCW in pattern space), global vertex indices.
+    fn tris<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        let off = self.offsets();
+        arr2(py, self.gs.iter().zip(&off).flat_map(|(g, o)| g.tris.iter().map(move |&i| i + o.0 as u32)).collect(), 3)
+    }
+
+    /// (Q,4) uint32 quads `q00, q10, q11, q01` (CCW in pattern space), global vertex indices.
+    fn quads<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        let off = self.offsets();
+        arr2(py, self.gs.iter().zip(&off).flat_map(|(g, o)| g.quads.iter().flat_map(move |q| q.map(|i| i + o.0 as u32))).collect(), 4)
+    }
+
+    /// (E,2) uint32 unique quad edges (the wireframe), global vertex indices.
+    fn wire_edges<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        let off = self.offsets();
+        let mut out: Vec<u32> = Vec::new();
+        for (g, o) in self.gs.iter().zip(&off) {
+            let mut seen = std::collections::HashSet::new();
+            for q in &g.quads {
+                for k in 0..4 {
+                    let (a, b) = (q[k], q[(k + 1) % 4]);
+                    if seen.insert((a.min(b), a.max(b))) {
+                        out.push(a + o.0 as u32);
+                        out.push(b + o.0 as u32);
+                    }
+                }
+            }
+        }
+        arr2(py, out, 2)
+    }
+
+    /// (Q,) uint32 patch id per quad (global over the set).
+    fn patch_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> {
+        let off = self.offsets();
+        let v: Vec<u32> = self.gs.iter().zip(&off).flat_map(|(g, o)| g.quad_patch.iter().map(move |&p| p + o.3 as u32)).collect();
+        v.into_pyarray(py)
+    }
+
+    /// (M,) uint32 piece id per vertex, global like `GarmentSet.piece_ids` (names: `piece_names`).
+    fn piece_ids<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> {
+        let off = self.offsets();
+        let v: Vec<u32> = self.gs.iter().zip(&off).flat_map(|(g, o)| g.piece.iter().map(move |&p| p + o.1 as u32)).collect();
+        v.into_pyarray(py)
+    }
+
+    /// (M,) uint8 garment index per vertex.
+    fn garment_ids<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u8>> {
+        let v: Vec<u8> = self.gs.iter().enumerate().flat_map(|(i, g)| std::iter::repeat(i as u8).take(g.pat.len())).collect();
+        v.into_pyarray(py)
+    }
+
+    /// (S,2) uint32 welded seam vertex pairs (retopo vertex indices, global).
+    fn seam_pairs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        let off = self.offsets();
+        arr2(py, self.gs.iter().zip(&off).flat_map(|(g, o)| g.seams.iter().flat_map(move |s| [s[0] + o.0 as u32, s[1] + o.0 as u32])).collect(), 2)
+    }
+
+    fn piece_names(&self) -> Vec<String> {
+        self.gs.iter().flat_map(|g| g.piece_names.iter().map(move |p| format!("{}/{}", g.id, p))).collect()
+    }
+
+    /// The locator: ((M,3) uint32 simulation vertex indices (global), (M,3) float32 barycentrics). A retopo vertex is
+    /// `sum(bary[k] * sim_pos[idx[k]])`.
+    fn locator<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyArray2<u32>>, Bound<'py, PyArray2<f32>>)> {
+        let idx: Vec<u32> = self.binds.iter().flat_map(|b| b.verts.iter().flat_map(|v| *v)).collect();
+        let bary: Vec<f32> = self.binds.iter().flat_map(|b| b.bary.iter().flat_map(|v| *v)).collect();
+        Ok((arr2(py, idx, 3)?, arr2(py, bary, 3)?))
+    }
+
+    /// Retopo vertex positions (M,3) from the simulation positions (N,3) of the whole garment set.
+    fn pose<'py>(&self, py: Python<'py>, sim_positions: PyArrayLike2<'py, f32, AllowTypeChange>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let p = positions_from(&sim_positions)?;
+        if p.len() != self.sim_vertices {
+            return Err(PyValueError::new_err(format!("expected {} simulation positions, got {}", self.sim_vertices, p.len())));
+        }
+        let mut out = Vec::with_capacity(self.vertex_count());
+        for b in &self.binds {
+            tailor_garment::pose_retopo(b, &p, &mut out);
+        }
+        to_array2(py, &out)
+    }
+
+    /// JSON of the flat layout: per garment `{id, pieces: [{name, piece, quad_offset, quad_count, vertex_offset,
+    /// vertex_count, patches, bbox: [x0, y0, x1, y1] (cm)}]}`; the quads / uv / patch ids come from the getters.
+    fn layout_json(&self) -> PyResult<String> {
+        let off = self.offsets();
+        let mut gj = Vec::new();
+        for (gi, (g, o)) in self.gs.iter().zip(&off).enumerate() {
+            let mut pieces = Vec::new();
+            let mut qbase = 0usize;
+            let mut vbase = 0usize;
+            for (pi, info) in g.pieces.iter().enumerate() {
+                let (mut mn, mut mx) = (tailor_geom::glam::Vec2::splat(f32::MAX), tailor_geom::glam::Vec2::splat(f32::MIN));
+                for (v, &pc) in g.piece.iter().enumerate() {
+                    if pc as usize == pi {
+                        mn = mn.min(g.pat[v]);
+                        mx = mx.max(g.pat[v]);
+                    }
+                }
+                pieces.push(serde_json::json!({
+                    "name": info.id, "piece": o.1 + pi, "quad_offset": o.2 + qbase, "quad_count": info.quads,
+                    "vertex_offset": o.0 + vbase, "vertex_count": info.vertices, "patches": info.patches,
+                    "symmetric": info.symmetric, "fallback": info.fallback, "invalid": info.invalid,
+                    "bbox": [mn.x, mn.y, mx.x, mx.y],
+                }));
+                qbase += info.quads;
+                vbase += info.vertices;
+            }
+            gj.push(serde_json::json!({"garment": gi, "id": g.id, "name": g.name, "vertex_offset": o.0, "quad_offset": o.2, "patch_offset": o.3, "pieces": pieces}));
+        }
+        serde_json::to_string(&serde_json::json!({"garments": gj})).map_err(ser_err)
+    }
+
+    /// Per garment: vertices, quads, patches, pieces (quads / patches / flags), triangles, seam pairs, the layout log,
+    /// locator numbers (clamped / unbound vertices).
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let gs: Vec<serde_json::Value> = self
+            .gs
+            .iter()
+            .zip(&self.binds)
+            .zip(&self.ids)
+            .map(|((g, b), id)| {
+                serde_json::json!({
+                    "id": id, "name": g.name, "vertices": g.pat.len(), "quads": g.quads.len(), "tris": g.tris.len() / 3,
+                    "patches": g.patch_count, "seam_pairs": g.seams.len(), "pieces": g.pieces, "log": g.log,
+                    "locator_clamped": b.clamped, "locator_unbound": b.unbound,
+                })
+            })
+            .collect();
+        let v = serde_json::json!({"spacing_cm": self.spacing, "build_ms": self.build_ms, "vertices": self.vertex_count(), "quads": self.quad_count(), "garments": gs});
         to_py(py, &v)
     }
 }
@@ -766,6 +994,12 @@ impl PySimulation {
         self.sim.reset();
     }
 
+    /// Put the cloth at `pos` (N,3) with no velocity, keeping the phase.
+    fn set_positions(&mut self, pos: PyArrayLike2<'_, f32, AllowTypeChange>) -> PyResult<()> {
+        let p = positions_from(&pos)?;
+        self.sim.set_positions(&p).map_err(verr)
+    }
+
     /// Animated body: collide against `a` blended into `b` while the next frame advances the blend from `t0` to `t1`.
     /// `b = None`: static body `a`.
     #[pyo3(signature = (a, b=None, t0=0.0, t1=0.0))]
@@ -844,6 +1078,7 @@ fn tailor_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_garments, m)?)?;
     m.add_class::<PyBodyShape>()?;
     m.add_class::<PyGarmentSet>()?;
+    m.add_class::<PyRetopo>()?;
     m.add_function(wrap_pyfunction!(presets, m)?)?;
     m.add_function(wrap_pyfunction!(param_schema, m)?)?;
     m.add_function(wrap_pyfunction!(default_params, m)?)?;

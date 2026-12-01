@@ -54,7 +54,7 @@ export class PatternView {
     container.appendChild(this.tip);
 
     this.k = 4; this.px = 20; this.py = 20;
-    this.opts = { edges: true, seams: true, grid: true, mesh: false };
+    this.opts = { edges: true, seams: true, grid: true, mesh: false, retopo: false };
     this.garments = [];
     this.userMoved = false;
     this.lastKey = '';
@@ -76,6 +76,16 @@ export class PatternView {
   setMeshes(meshes) {
     this.meshes = meshes || {};
     this._render();
+  }
+
+  /**
+   * Retopo quad layouts (M6) keyed like the garments: {key: {uv: Float32Array (cm), quads: Uint32Array (4 per quad, local
+   * vertex ids), patch: Uint32Array per quad, byPiece: [Uint32Array of quad numbers per piece]}}. Drawn when the
+   * "retopo" option is on (coloured by patch).
+   */
+  setRetopo(maps) {
+    this.retopos = maps || {};
+    if (this.opts.retopo) this._render();
   }
 
   /** garments: [{key, label, slot, outline, validation}] */
@@ -170,6 +180,27 @@ export class PatternView {
           d: d.join(''), fill: 'none', stroke: `hsl(${hue} 40% 78% / 0.55)`, 'stroke-width': 0.6, 'vector-effect': 'non-scaling-stroke',
           'stroke-linejoin': 'round', 'pointer-events': 'none',
         }, pg);
+      }
+      const rq = this.opts.retopo && this.retopos ? this.retopos[g.key] : null;
+      if (rq && rq.byPiece[pieceNo]) {
+        // retopo quad layout of the piece, one filled path per patch (colour = patch), same transform as the outline
+        const { uv, quads, patch } = rq, ids = rq.byPiece[pieceNo], byPatch = new Map();
+        for (let k = 0; k < ids.length; k++) {
+          const q = ids[k], pa = patch[q];
+          let d = byPatch.get(pa);
+          if (d === undefined) byPatch.set(pa, d = []);
+          for (let c = 0; c < 4; c++) {
+            const v = quads[4 * q + c];
+            d.push((c ? 'L' : 'M') + (ox + uv[2 * v] - minx).toFixed(2) + ' ' + (oy + maxy - uv[2 * v + 1]).toFixed(2));
+          }
+          d.push('Z');
+        }
+        for (const [pa, d] of byPatch) {
+          el('path', {
+            d: d.join(''), fill: `hsl(${((pa * 0.618) % 1) * 360} 65% 65% / 0.8)`, stroke: '#1b1e25', 'stroke-width': 0.8,
+            'vector-effect': 'non-scaling-stroke', 'stroke-linejoin': 'round', 'pointer-events': 'none',
+          }, pg);
+        }
       }
       // fold lines
       for (const f of p.folds) {

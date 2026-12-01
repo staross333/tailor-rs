@@ -3,6 +3,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
 import { Garments } from '/garments.js';
 import { Sim } from '/sim.js';
+import { Retopo } from '/retopo.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -670,6 +671,8 @@ const GarmentView = {
       }
       sp.needsUpdate = true;
     }
+    // the retopo view (retopo.js) poses its game mesh from whatever positions the cloth shows (live sim, recording)
+    document.dispatchEvent(new CustomEvent('tailor:clothpos', { detail: { pos: arr } }));
   },
   /** strain: Float32Array per particle (fraction) or null = piece colours again. blue 0% -> green 3% -> red >= 15%. */
   setStrain(strain) {
@@ -688,8 +691,14 @@ const GarmentView = {
     ca.needsUpdate = true;
   },
 };
-Garments.onMesh = (m) => { showGarmentMesh(m); Sim.onMesh(m); };
+Garments.onMesh = (m) => { showGarmentMesh(m); Sim.onMesh(m); Retopo.onMesh(m); };
 Sim.init({ view: GarmentView, request: () => Garments.request() });
+Retopo.init({
+  THREE, scene, request: () => Garments.request(), patternView: () => Garments.patternView(),
+  cloth: () => ({ mesh: garmentMesh, wire: garmentWire, group: garmentGroup }),
+  // normals follow the shown cloth: the retopo mesh sits 4 mm outside it
+  positions: () => (garmentMesh ? garmentMesh.geometry.attributes.position.array : null),
+});
 
 // ---------- Rust stream test ----------
 let ws = null;

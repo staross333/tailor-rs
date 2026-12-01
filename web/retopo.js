@@ -1,0 +1,230 @@
+// Retopo tab (M6): game topology made on the flat pattern pieces (quad planes), shown in 3D on the cloth and in 2D as a flat
+// layout coloured by patch. The server (POST /api/retopo) sends the quad mesh in pattern space plus the locator (3 simulation
+// vertices + barycentrics per game vertex); every time the cloth view gets positions (`tailor:clothpos`, dispatched by
+// app.js: live simulation, recorded playback, the arranged start) the game mesh is posed here, lifted OFFSET along its normals.
+const $ = (id) => document.getElementById(id);
+const OFFSET = 0.004; // m, along the vertex normals (the wire / patch mesh sits above the cloth)
+
+const R = {
+  ctx: null, data: null, req: null, busy: false, again: false, timer: 0, seq: 0, cloth: null,
+  mesh: null, wire: null, group: null, P: null, N: null, Q: null, meshPos: null, raf: 0, lastPos: null,
+};
+
+function hsv(h, s, v) {
+  const i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s);
+  return [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][i % 6];
+}
+
+function parse(buf) {
+  const hlen = new DataView(buf).getUint32(0, true);
+  const hdr = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hlen)));
+  let off = 4 + hlen;
+  const take = (Type, n) => { const a = new Type(buf, off, n); off += n * Type.BYTES_PER_ELEMENT; return a; };
+  const M = hdr.mcount, T = hdr.tcount, Q = hdr.qcount, E = hdr.ecount;
+  const uv = take(Float32Array, M * 2), tris = take(Uint32Array, T * 3), quads = take(Uint32Array, Q * 4), wire = take(Uint32Array, E * 2);
+  const patch = take(Uint32Array, Q), pid = take(Uint32Array, M), locIdx = take(Uint32Array, M * 3), locBary = take(Float32Array, M * 3);
+  const gid = new Uint8Array(buf, off, M);
+  return { hdr, uv, tris, quads, wire, patch, pid, locIdx, locBary, gid };
+}
+
+function mode() { return $('rt-view').value; }
+function quadTopology() { return $('rt-topo').value === 'quad'; }
+
+function clearObjects() {
+  if (R.group) {
+    R.ctx.scene.remove(R.group);
+    for (const c of R.group.children) { c.geometry.dispose(); c.material.dispose(); }
+  }
+  R.group = R.mesh = R.wire = null;
+}
+
+function buildObjects() {
+  const { THREE, scene } = R.ctx, d = R.data;
+  clearObjects();
+  const M = d.hdr.mcount, T = d.hdr.tcount;
+  R.P = new Float32Array(M * 3); R.N = new Float32Array(M * 3); R.Q = new Float32Array(M * 3);
+  R.meshPos = new Float32Array(T * 9);
+  R.group = new THREE.Group();
+  // patch mesh: not indexed (a vertex on a patch border belongs to several colours)
+  const col = new Float32Array(T * 9);
+  for (let t = 0; t < T; t++) {
+    const c = hsv(((d.patch[t >> 1] * 0.618) % 1), 0.35, 0.95);
+    for (let k = 0; k < 3; k++) col.set(c, 9 * t + 3 * k);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(R.meshPos, 3).setUsage(THREE.DynamicDrawUsage));
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(T * 9), 3).setUsage(THREE.DynamicDrawUsage));
+  R.mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
+    vertexColors: true, side: THREE.DoubleSide, roughness: 0.8, metalness: 0, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+  }));
+  R.mesh.frustumCulled = false;
+  R.group.add(R.mesh);
+  // wireframe: the quad edges only (no diagonals)
+  const wg = new THREE.BufferGeometry();
+  wg.setAttribute('position', new THREE.BufferAttribute(R.Q, 3).setUsage(THREE.DynamicDrawUsage));
+  wg.setIndex(new THREE.BufferAttribute(d.wire, 1));
+  R.wire = new THREE.LineSegments(wg, new THREE.LineBasicMaterial({ color: 0x15171c }));
+  R.wire.frustumCulled = false;
+  R.wire.renderOrder = 3;
+  R.group.add(R.wire);
+  scene.add(R.group);
+}
+
+/** Retopo vertex positions from the simulation positions `pos` (N x 3). */
+function pose(pos) {
+  const d = R.data, M = d.hdr.mcount, P = R.P, idx = d.locIdx, bw = d.locBary;
+  for (let m = 0; m < M; m++) {
+    const a = 3 * idx[3 * m], b = 3 * idx[3 * m + 1], c = 3 * idx[3 * m + 2], w0 = bw[3 * m], w1 = bw[3 * m + 1], w2 = bw[3 * m + 2];
+    for (let k = 0; k < 3; k++) P[3 * m + k] = w0 * pos[a + k] + w1 * pos[b + k] + w2 * pos[c + k];
+  }
+  // smooth vertex normals (area weighted) -> lift
+  const N = R.N, Q = R.Q, tris = d.tris, T = d.hdr.tcount;
+  N.fill(0);
+  for (let t = 0; t < T; t++) {
+    const a = 3 * tris[3 * t], b = 3 * tris[3 * t + 1], c = 3 * tris[3 * t + 2];
+    const ux = P[b] - P[a], uy = P[b + 1] - P[a + 1], uz = P[b + 2] - P[a + 2];
+    const vx = P[c] - P[a], vy = P[c + 1] - P[a + 1], vz = P[c + 2] - P[a + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    for (const i of [a, b, c]) { N[i] += nx; N[i + 1] += ny; N[i + 2] += nz; }
+  }
+  for (let m = 0; m < M; m++) {
+    const l = Math.hypot(N[3 * m], N[3 * m + 1], N[3 * m + 2]) || 1, s = OFFSET / l;
+    for (let k = 0; k < 3; k++) Q[3 * m + k] = P[3 * m + k] + N[3 * m + k] * s;
+  }
+  const mp = R.meshPos;
+  for (let k = 0; k < tris.length; k++) { const v = 3 * tris[k]; mp[3 * k] = Q[v]; mp[3 * k + 1] = Q[v + 1]; mp[3 * k + 2] = Q[v + 2]; }
+  R.mesh.geometry.attributes.position.needsUpdate = true;
+  R.mesh.geometry.computeVertexNormals();
+  R.wire.geometry.attributes.position.needsUpdate = true;
+}
+
+function flush() {
+  R.raf = 0;
+  if (!R.data || !R.group || !R.lastPos || !R.group.visible) return;
+  if (R.lastPos.length / 3 !== R.data.hdr.sim_vertices) return;
+  pose(R.lastPos);
+}
+
+function poseSoon(pos) {
+  R.lastPos = pos;
+  if (!R.raf) R.raf = requestAnimationFrame(flush);
+}
+
+/** Visibility of the cloth / retopo objects for the selected 3D view. */
+function applyView() {
+  const m = mode(), quad = quadTopology(), c = R.ctx ? R.ctx.cloth() : null;
+  const have = quad && R.data && R.group;
+  if (R.group) R.group.visible = !!have && m !== 'off';
+  if (R.mesh) R.mesh.visible = m === 'patches' || m === 'both';
+  if (R.wire) R.wire.visible = m === 'wire' || m === 'both';
+  if (c && c.mesh) {
+    if (quad) c.mesh.visible = !(have && (m === 'patches' || m === 'both'));
+    else c.mesh.visible = true;
+    if (c.wire) {
+      if (!quad && m !== 'off') c.wire.visible = m === 'wire' || m === 'both';
+      else if (m === 'off' || quad) c.wire.visible = $('g3d-wire').checked && !(have && (m === 'patches' || m === 'both'));
+    }
+  }
+  if (have && R.mesh.visible || have && R.wire.visible) {
+    const p = R.ctx.positions();
+    if (p) poseSoon(p);
+  }
+}
+
+function applyFlat() {
+  const pv = R.ctx.patternView(), on = $('rt-flat').checked;
+  if (!pv) return;
+  if (quadTopology()) {
+    pv.setOption('mesh', $('pat-mesh').checked);
+    pv.setOption('retopo', on);
+  } else {
+    pv.setOption('retopo', false);
+    pv.setOption('mesh', on || $('pat-mesh').checked);
+    if (on) $('pat-mesh').checked = true;
+  }
+}
+
+function maps2d() {
+  const d = R.data, req = R.req, out = {};
+  d.hdr.layout.garments.forEach((lg, gi) => {
+    const st = d.hdr.stats.garments[gi], vo = lg.vertex_offset, vc = st.vertices, qo = lg.quad_offset, qc = st.quads;
+    const quads = new Uint32Array(qc * 4);
+    for (let i = 0; i < qc * 4; i++) quads[i] = d.quads[qo * 4 + i] - vo;
+    const byPiece = lg.pieces.map((p) => { const a = new Uint32Array(p.quad_count); for (let i = 0; i < a.length; i++) a[i] = p.quad_offset - qo + i; return a; });
+    const g = req.garments[gi];
+    out[(g.slot || '') + ':' + g.preset] = { uv: d.uv.subarray(vo * 2, (vo + vc) * 2), quads, patch: d.patch.subarray(qo, qo + qc), byPiece };
+  });
+  return out;
+}
+
+function summary() {
+  const d = R.data;
+  if (!d) { $('rt-summary').textContent = ''; return; }
+  const lines = [];
+  for (const g of d.hdr.stats.garments) {
+    lines.push(`${g.id}: ${g.quads} quads, ${g.patches} patches, ${g.vertices} verts (${g.seam_pairs} seam pairs)`);
+    for (const p of g.pieces) {
+      const fl = [p.symmetric ? 'symmetric' : '', p.fallback ? p.fallback + ' fallback' : '', p.invalid ? p.invalid + ' INVALID' : ''].filter(Boolean).join(', ');
+      lines.push(`  ${p.id}: ${p.quads}q ${p.patches}p${fl ? ' (' + fl + ')' : ''}`);
+    }
+    if (g.locator_clamped || g.locator_unbound) lines.push(`  locator: ${g.locator_clamped} outside their piece mesh (clamped), ${g.locator_unbound} unbound`);
+  }
+  $('rt-summary').textContent = lines.join('\n');
+}
+
+async function build() {
+  if (R.busy) { R.again = true; return; }
+  const info = $('rt-info');
+  const base = R.ctx.request();
+  if (!base) { info.textContent = 'build the garments first (Tailor tab, load a body)'; return; }
+  R.busy = true; R.again = false;
+  const seq = ++R.seq;
+  info.textContent = 'building...';
+  try {
+    const body = { ...base, retopo_spacing: +$('rt-sp').value };
+    const t0 = performance.now();
+    const r = await fetch('/api/retopo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(r.status + ' ' + (await r.text()));
+    const data = parse(await r.arrayBuffer());
+    if (seq === R.seq && !R.again) {
+      R.data = data; R.req = base;
+      buildObjects();
+      R.ctx.patternView()?.setRetopo(maps2d());
+      applyView(); applyFlat(); summary();
+      info.textContent = `${data.hdr.mcount} vertices, ${data.hdr.qcount} quads at ${data.hdr.spacing_cm.toFixed(1)} cm · server ${data.hdr.stats.build_ms.toFixed(0)} ms, total ${(performance.now() - t0).toFixed(0)} ms`;
+    }
+  } catch (e) {
+    info.textContent = 'retopo error: ' + e;
+  } finally {
+    R.busy = false;
+    if (R.again) schedule(0);
+  }
+}
+
+function schedule(delay) {
+  clearTimeout(R.timer);
+  R.timer = setTimeout(build, delay);
+}
+
+export const Retopo = {
+  init(ctx) {
+    R.ctx = ctx;
+    $('rt-sp').oninput = () => { $('rt-spval').textContent = (+$('rt-sp').value).toFixed(1) + ' cm'; schedule(300); };
+    $('rt-build').onclick = () => schedule(0);
+    $('rt-topo').onchange = () => { applyView(); applyFlat(); if (quadTopology() && !R.data) schedule(0); };
+    $('rt-view').onchange = applyView;
+    $('rt-flat').onchange = applyFlat;
+    // the cloth view got positions (live sim / recording / arranged start): pose the game mesh with them
+    document.addEventListener('tailor:clothpos', (e) => { if (R.group && R.group.visible) poseSoon(e.detail.pos); });
+  },
+  /** A new arranged garment mesh was built (or null): rebuild the retopo for it. */
+  onMesh(m) {
+    if (!m) { R.data = null; clearObjects(); R.ctx.patternView()?.setRetopo({}); summary(); return; }
+    // the meshes of the cloth view are new objects: keep our visibility rules
+    R.cloth = null;
+    if (quadTopology()) schedule(250);
+    else applyView();
+    setTimeout(applyView, 0);
+  },
+};

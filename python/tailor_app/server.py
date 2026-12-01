@@ -713,6 +713,33 @@ def make_simulation(req: GarmentsReq, params: Optional[dict] = None):
     return sim, {**meta, "floor_y": floor_y, "particles": sim.n_particles, "spacing": req.spacing}
 
 
+def cloth_deviation(job: str, x0: np.ndarray, frames: list, mats: np.ndarray) -> np.ndarray:
+    """How far each cloth particle moves away from where plain skinning would put it: the particle copies the skin
+    weights of its nearest body vertex (rest pose = the drape the recording started from; rest skinning matrices are
+    the identity) and is posed with the clip's matrices. Returns the max over the recorded frames (metres, (N,))."""
+    pkg = get_entry(job)["pkg"]
+    body = pkg["verts"].astype(np.float32)
+    W = pkg["weights"].astype(np.float32)                       # (V, J)
+    n = len(x0)
+    near = np.empty(n, dtype=np.int64)
+    b2 = (body * body).sum(1)
+    for s in range(0, n, 1024):                                 # nearest body vertex, chunked
+        a = x0[s:s + 1024]
+        d = b2[None, :] - 2.0 * (a @ body.T)
+        near[s:s + 1024] = d.argmin(1)
+    w = W[near]                                                 # (N, J)
+    xh = np.concatenate([x0, np.ones((n, 1), np.float32)], 1)    # (N, 4)
+    dev = np.zeros(n, np.float32)
+    for f, fb in enumerate(frames):
+        if f >= len(mats):
+            break
+        act = np.frombuffer(fb, dtype="<f4", count=n * 3).reshape(n, 3)
+        m = mats[f][:, :3, :].astype(np.float32)                # (J, 3, 4), column vectors
+        pred = np.einsum("nj,jab,nb->na", w, m, xh, optimize=True)
+        dev = np.maximum(dev, np.linalg.norm(act - pred, axis=1))
+    return dev
+
+
 class SimWorker(threading.Thread):
     """One simulation of a websocket session. All Rust calls happen on this thread (commands arrive through a queue);
     the event loop only picks up the latest published frame / the queued JSON messages."""
@@ -824,7 +851,8 @@ class SimWorker(threading.Thread):
         fps = get_clip(self.job, clip, in_place)["fps"]
         n = max(1, min(len(mats), int(round(seconds * fps))))
         self.running = False
-        self.rec = {"clip": clip, "in_place": in_place, "lead": self.LEAD_KEYS, "keys": self.LEAD_KEYS + n,
+        self.rec = {"x0": np.array(self.sim.positions(), dtype=np.float32),   # drape on the rest pose
+                    "clip": clip, "in_place": in_place, "lead": self.LEAD_KEYS, "keys": self.LEAD_KEYS + n,
                     "k": 0, "sdf": None, "frames": [], "done": False, "t0": time.perf_counter(),
                     "fps": get_clip(self.job, clip, in_place)["fps"], "start_phase": self.sim.phase}
         self.msgs.append({"type": "rec", "state": "start", "clip": clip, "in_place": in_place, "keys": self.rec["keys"],
@@ -870,11 +898,19 @@ class SimWorker(threading.Thread):
     def _rec_finish(self, stopped: bool):
         r = self.rec
         r["done"] = True
-        # back to the rest-pose body (the rest SDF of the session) for live simulation
+        self._stats()                                   # end of the clip (against the posed body)
+        # back to the rest-pose body and the drape the recording started from, for live simulation
         self.sim.set_body(get_entry(self.job)["sdf8"])
+        self.sim.set_positions(r["x0"])
         self.msgs.append({"type": "rec", "state": "stopped" if stopped else "done", "frames": len(r["frames"]),
                           "seconds": time.perf_counter() - r["t0"]})
-        self._stats()
+        if r["frames"]:
+            print(f"[rec] deviation over {len(r['frames'])} frames...", flush=True)
+            dev = cloth_deviation(self.job, r["x0"], r["frames"], get_clip(self.job, r["clip"], r["in_place"])["mats"])
+            r["dev"] = dev
+            self.msgs.append({"type": "deviation", "dev_cm": np.round(dev * 100, 2).tolist(),
+                              "under_1cm": float((dev < 0.01).mean()), "under_2cm": float((dev < 0.02).mean()),
+                              "p50_cm": float(np.percentile(dev, 50) * 100), "max_cm": float(dev.max() * 100)})
 
     def run(self):
         next_pub = next_stats = 0.0
@@ -897,6 +933,8 @@ class SimWorker(threading.Thread):
                 try:
                     self._rec_step()
                 except Exception as e:
+                    import traceback
+                    traceback.print_exc()
                     self.rec["done"] = True
                     self.msgs.append({"type": "error", "message": f"record: {e}"})
                 continue
@@ -959,6 +997,25 @@ def m4check():
         return {"found": False}
     with open(path, "r", encoding="utf-8") as f:
         return {"found": True, **json.load(f)}
+
+
+# ------------------------------------------------------------------------------------------------ M6: retopo
+class RetopoReq(GarmentsReq):
+    retopo_spacing: float = 2.5     # cm, game mesh size (quad planes)
+
+
+@app.post("/api/retopo")
+def retopo_route(req: RetopoReq):
+    """Game topology (QuadPlanes) of the garments of a /api/garments request (same build, cached), plus the locator that
+    poses it from the simulation positions (`tailor_app.retopo.payload` documents the binary layout)."""
+    from . import retopo as rt_mod
+    base = GarmentsReq(job=req.job, garments=req.garments, spacing=req.spacing, style=req.style, layering=req.layering, figure=req.figure)
+    gs, meta = build_cached(base)
+    try:
+        rt = rt_mod.build(gs, req.retopo_spacing)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return Response(rt_mod.payload(rt, {"sim_vertices": gs.vertex_count, "spacing": req.spacing}), media_type="application/octet-stream")
 
 
 @app.get("/")

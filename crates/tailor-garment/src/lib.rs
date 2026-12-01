@@ -6,7 +6,9 @@ pub mod arranger;
 pub mod bodyshape;
 pub mod builder;
 pub mod fabric;
+pub mod locator;
 pub mod poly;
+pub mod quadplanes;
 pub mod stats;
 pub mod triangulator;
 pub mod unity;
@@ -15,6 +17,8 @@ pub use arranger::StudioArranger;
 pub use bodyshape::{ArmJoints, BodyShape, Figure, ShapeFrame, GRID_CELL};
 pub use builder::{bend_weights, build_garment, build_garment_with, fold_weights, BendKind, BuildOptions, GarmentData, SeamInfo};
 pub use fabric::Fabric;
+pub use locator::{bind as bind_retopo, pose as pose_retopo, sim_placer, Binding, PatternLocator};
+pub use quadplanes::{build_quadplanes, QuadGarment, QuadPieceInfo};
 pub use stats::{arrange_stats, mesh_stats, ArrangeStats, MeshStats};
 pub use triangulator::{build_cloth_mesh, ClothMesh, MeshSizing, MeshStyle};
 

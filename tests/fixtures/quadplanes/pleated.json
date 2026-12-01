@@ -1,0 +1,1 @@
+{"vertices":1659,"quads":1536,"seams":108,"hash_tris":"98d77961a2c6297b","hash_seams":"43c82b2e9c2785aa","log":"Pleated skirt: quad planes 1536 quads in 2 patches [pleatSkirt 1 pleatBand 1s ], 1659 vertices before welding, 18 mirrored segment pairs. ","pieces":[{"id":"pleatSkirt","vertices":1560,"quads":1472,"patches":1},{"id":"pleatBand","vertices":99,"quads":64,"patches":1}]}
