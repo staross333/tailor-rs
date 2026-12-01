@@ -179,6 +179,8 @@ pub struct Simulation {
     since_build: f32,
     pub frame: u64,
     seam_rest0: Vec<f32>,
+    /// inverse masses as built (`set_anchors` pins some to 0)
+    w0: Vec<f32>,
     bend_compliance0: Vec<f32>,
     crease: Vec<bool>,
     pub garments: Vec<GarmentRange>,
@@ -261,6 +263,7 @@ impl Simulation {
         }
         let arr = SolverArrays::build(&inp);
         let mut sim = Simulation {
+            w0: arr.w.clone(),
             seam_rest0: inp.seam_rest.clone(),
             bend_compliance0: arr.bend_compliance.clone(),
             initial: inp.x.clone(),
@@ -368,6 +371,36 @@ impl Simulation {
         self.arr.body_vel.clear();
         self.arr.body_vel.extend_from_slice(v);
         Ok(())
+    }
+
+    /// Game cloth: skinned anchors for the next frame(s), moving from `a` to `b` with the body blend (`set_body` t0..t1),
+    /// and per particle max distance from them (<= 0: pinned, follows the anchor exactly). Empty `a` = off (masses back).
+    pub fn set_anchors(&mut self, a: &[Vec3], b: &[Vec3], max_dist: &[f32]) -> Result<(), String> {
+        let n = self.arr.n;
+        if a.is_empty() {
+            self.arr.anchor_a.clear();
+            self.arr.anchor_b.clear();
+            self.arr.max_dist.clear();
+            self.arr.w.copy_from_slice(&self.w0);
+            return Ok(());
+        }
+        if a.len() != n || b.len() != n || max_dist.len() != n {
+            return Err(format!("anchors: {} / {} / {} values for {} particles", a.len(), b.len(), max_dist.len(), n));
+        }
+        self.arr.anchor_a = a.to_vec();
+        self.arr.anchor_b = b.to_vec();
+        self.arr.max_dist = max_dist.to_vec();
+        for i in 0..n {
+            self.arr.w[i] = if max_dist[i] <= 0.0 { 0.0 } else { self.w0[i] };
+        }
+        Ok(())
+    }
+
+    /// Skip the sewing schedule (zip / settle): the cloth is already assembled (game cloth on a skinned mesh).
+    pub fn go_live(&mut self) {
+        self.phase = Phase::Live;
+        self.phase_time = 0.0;
+        self.since_build = self.params.start_ease.max(0.0) + 1.0;
     }
 
     pub fn seam_pairs(&self) -> &[[u32; 2]] {

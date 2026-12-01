@@ -190,9 +190,12 @@
       <input type="range" id="rt-lo" min="0.5" max="10" step="0.5" value="2"></div>
     <div class="sl"><div class="sl-h"><span>Simulated from</span><span class="mono" id="rt-hival">6.0 cm</span></div>
       <input type="range" id="rt-hi" min="1" max="20" step="0.5" value="6"></div>
+    <div class="sl"><div class="sl-h"><span>Max distance (sim weight 1)</span><span class="mono" id="rt-maxdval">10 cm</span></div>
+      <input type="range" id="rt-maxd" min="1" max="30" step="1" value="10"></div>
+    <div class="row"><button id="rt-gsim" disabled>Simulate game cloth</button><span id="rt-gsim-info" class="mut small"></span></div>
     <div class="row"><span class="mut" style="flex:0 0 56px">Motion</span>
-      <select id="rt-motion" style="flex:1;min-width:0"><option value="blend">skinned + simulation (by sim weight)</option>
-        <option value="skin">skinned only</option><option value="sim">simulation only</option></select></div>
+      <select id="rt-motion" style="flex:1;min-width:0"><option value="game">game cloth (low-res sim + skinning)</option>
+        <option value="skin">skinned only</option><option value="sim">high-res sim (recorded)</option></select></div>
     <div class="row"><label><input type="checkbox" id="rt-wcol"> colour by sim weight (blue = skinned, red = simulated)</label></div>
     <div class="row">
       <button id="rt-play" disabled>Play</button>
@@ -203,8 +206,9 @@
     <p class="mut small">Each game vertex copies the skin weights of the nearest body vertex in the A-pose (the bind pose, where
       the cloth was draped), smoothed over the game mesh, 4 bones max. Over the recording, the distance between the simulated
       cloth and that skinning gives each vertex a simulation weight: 0 below "skinned below", 1 from "simulated from"
-      (smooth in between). Playback shows skinned + weight x (simulated - skinned), what a game gets from skinning with
-      physics only on the weighted vertices.</p>
+      (smooth in between). "Simulate game cloth" runs the same solver on the game mesh the way an engine drives cloth:
+      weight-0 vertices follow the skinning, the others are simulated within weight x max distance of their skinned
+      position, colliding with the body.</p>
   </div>
 </div>
 <script type="module" src="/app.js"></script>

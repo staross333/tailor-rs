@@ -38,6 +38,24 @@ sk = [m for m in msgs() if m.get("type") == "skin"][0]
 print({k: (round(v, 3) if isinstance(v, float) else v) for k, v in sk.items()})
 b = server._skins[sk["token"]]
 print("payload", len(b) / 1e6, "MB")
+t0 = time.perf_counter()
+w._handle({"cmd": "game_sim", "lo_cm": 2, "hi_cm": 6, "max_dist_cm": 10})
+gm = [m for m in msgs() if m.get("type") == "game_sim" and m["state"] == "done"][0]
+print(f"game sim {time.perf_counter() - t0:.1f} s:", gm)
+import numpy as np
+gb = server._skins[gm["token"]]
+hl = struct.unpack("<I", gb[:4])[0]
+pos = np.frombuffer(gb[4 + hl:], "<f4").reshape(gm["frames"], gm["mcount"], 3)
+skn = w.skin["sk"]["skinned"]
+d = np.linalg.norm(pos - skn, axis=2)
+print(f"game cloth vs skinned: median {np.median(d) * 100:.2f} cm, p95 {np.percentile(d, 95) * 100:.1f} cm, max {d.max() * 100:.1f} cm, "
+      f"nan {np.isnan(pos).any()}")
+body = server.get_entry(JOB)["body"]
+mats = server.get_clip(JOB, CLIP, True)["mats"]
+f = gm["frames"] - 1
+sdf = body.bake_sdf(body.pose(mats[f]), 0.008, 0.05)
+inside = np.asarray(sdf.sample(pos[f])) < 0
+print(f"last frame: {inside.mean() * 100:.2f}% of game vertices inside the body")
 w._handle({"cmd": "rec_frame", "f": 3})
 seq, data = w.latest
 print("rec_frame header", hex(struct.unpack("<I", data[:4])[0]))

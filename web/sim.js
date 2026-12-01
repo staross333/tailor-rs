@@ -131,8 +131,11 @@ function onMessage(ev) {
     $('rec-dev').disabled = false;
   } else if (m.type === 'skin') {
     document.dispatchEvent(new CustomEvent('tailor:skin', { detail: m }));
+  } else if (m.type === 'game_sim') {
+    document.dispatchEvent(new CustomEvent('tailor:gamesim', { detail: m }));
   } else if (m.type === 'error') {
     if (m.message.startsWith('skin:')) document.dispatchEvent(new CustomEvent('tailor:skin', { detail: { error: m.message } }));
+    if (m.message.startsWith('game_sim:')) document.dispatchEvent(new CustomEvent('tailor:gamesim', { detail: { error: m.message } }));
     setInfo('error: ' + m.message);
     S.running = false;
     buttons();

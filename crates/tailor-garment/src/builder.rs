@@ -487,6 +487,61 @@ pub fn build_garment_with(pattern: &SGarment, opt: &BuildOptions) -> Result<Garm
 }
 
 #[inline]
+/// The game mesh (`QuadGarment`) of `src` as a simulation garment at `pos` (metres): same fabric, constraints made by
+/// the same code as the simulation mesh (membrane, edges, Bergou hinges from the flat pattern), seam pairs kept (rest 0).
+pub fn garment_from_quads(q: &crate::QuadGarment, src: &GarmentData, pos: Vec<Vec3>) -> Result<GarmentData, String> {
+    let n = q.pat.len();
+    if pos.len() != n {
+        return Err(format!("{} positions for {} game vertices", pos.len(), n));
+    }
+    let mut g = GarmentData {
+        name: src.name.clone(),
+        id: src.id.clone(),
+        slot: src.slot.clone(),
+        fabric: src.fabric.clone(),
+        color: src.color,
+        piece_colors: src.piece_colors.clone(),
+        build_profile: String::new(),
+        warnings: vec![],
+        pos,
+        uv: q.pat.clone(),
+        pat: q.pat.clone(),
+        piece: q.piece.clone(),
+        mass: vec![0.0; n],
+        near_seam: vec![false; n],
+        tris: vec![],
+        stretch: vec![],
+        stretch_rest: vec![],
+        stretch_compliance: vec![],
+        membrane: vec![],
+        mem_inv_dm: vec![],
+        mem_compliance: vec![],
+        bend: vec![],
+        bend_k: vec![],
+        bend_compliance: vec![],
+        bend_kind: vec![],
+        seams: q.seams.clone(),
+        seam_labels: q.seam_labels.clone(),
+        seam_of: vec![0; q.seams.len()],
+        seam_info: vec![],
+        piece_names: q.piece_names.clone(),
+        crease: vec![false; n],
+        plane: None,
+        mirror_render: false,
+        boundary_loop: None,
+        pattern: src.pattern.clone(),
+    };
+    add_triangles_and_constraints(&mut g, &q.tris, None);
+    // vertices of no triangle (should not happen) still need a finite mass
+    let m_min = g.mass.iter().copied().filter(|&m| m > 0.0).fold(f32::INFINITY, f32::min);
+    for m in g.mass.iter_mut() {
+        if *m <= 0.0 {
+            *m = if m_min.is_finite() { m_min } else { 1e-4 };
+        }
+    }
+    Ok(g)
+}
+
 pub fn edge_key(a: u32, b: u32) -> u64 {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
     ((lo as u64) << 32) | hi as u64

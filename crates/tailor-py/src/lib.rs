@@ -596,6 +596,42 @@ impl PyGarmentSet {
         })
     }
 
+    /// Game cloth: a `Simulation` on the game mesh `rt` (made from this set) at `positions` (M,3) (all game vertices,
+    /// retopo order): same solver, same fabric, constraints from the flat pattern of the game mesh, already live.
+    #[pyo3(signature = (rt, positions, sdf, params=None))]
+    fn game_simulation(
+        &self,
+        py: Python<'_>,
+        rt: PyRef<'_, PyRetopo>,
+        positions: PyArrayLike2<'_, f32, AllowTypeChange>,
+        sdf: PyRef<'_, PySdfGrid>,
+        params: Option<&str>,
+    ) -> PyResult<PySimulation> {
+        if rt.gs.len() != self.gs.len() {
+            return Err(PyValueError::new_err("the retopo was not made from this garment set"));
+        }
+        let pos = positions_from(&positions)?;
+        let total: usize = rt.gs.iter().map(|q| q.pat.len()).sum();
+        if pos.len() != total {
+            return Err(PyValueError::new_err(format!("{} positions for {} game vertices", pos.len(), total)));
+        }
+        let mut gd = Vec::with_capacity(rt.gs.len());
+        let mut off = 0;
+        for (q, src) in rt.gs.iter().zip(&self.gs) {
+            let n = q.pat.len();
+            gd.push(tailor_garment::garment_from_quads(q, src, pos[off..off + n].to_vec()).map_err(verr)?);
+            off += n;
+        }
+        let mut p = sim_params_from(params)?;
+        if params.map_or(true, |j| !j.contains("spacing_cm")) {
+            p.spacing_cm = rt.spacing;
+        }
+        let grid = sdf.inner.clone();
+        let mut sim = py.detach(|| tailor_sim::Simulation::new(&gd, grid, p)).map_err(verr)?;
+        sim.go_live();
+        Ok(PySimulation { sim })
+    }
+
     /// (N,3) float32 positions of all garments, concatenated (flat pattern until `arrange` is called).
     fn positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let all: Vec<Vec3> = self.gs.iter().flat_map(|g| g.pos.iter().copied()).collect();
@@ -992,6 +1028,33 @@ impl PySimulation {
 
     fn reset(&mut self) {
         self.sim.reset();
+    }
+
+    /// Game cloth: skinned anchor positions `a` -> `b` (N,3) over the next frame(s) (same blend as `set_body`) and max
+    /// distance (N,) metres from them (<= 0 = pinned). `a = None`: off.
+    #[pyo3(signature = (a=None, b=None, max_dist=None))]
+    fn set_anchors(
+        &mut self,
+        a: Option<PyArrayLike2<'_, f32, AllowTypeChange>>,
+        b: Option<PyArrayLike2<'_, f32, AllowTypeChange>>,
+        max_dist: Option<PyArrayLike1<'_, f32, AllowTypeChange>>,
+    ) -> PyResult<()> {
+        let Some(a) = a else { return self.sim.set_anchors(&[], &[], &[]).map_err(verr) };
+        let pa = positions_from(&a)?;
+        let pb = match b {
+            Some(b) => positions_from(&b)?,
+            None => pa.clone(),
+        };
+        let md: Vec<f32> = match max_dist {
+            Some(m) => m.as_array().iter().copied().collect(),
+            None => vec![0.0; pa.len()],
+        };
+        self.sim.set_anchors(&pa, &pb, &md).map_err(verr)
+    }
+
+    /// Skip the sewing schedule (the cloth is already assembled).
+    fn go_live(&mut self) {
+        self.sim.go_live();
     }
 
     /// Put the cloth at `pos` (N,3) with no velocity, keeping the phase.

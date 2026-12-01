@@ -9,7 +9,46 @@ const R = {
   ctx: null, data: null, req: null, busy: false, again: false, timer: 0, seq: 0, cloth: null, active: false, stale: false,
   mesh: null, wire: null, group: null, P: null, N: null, Q: null, meshPos: null, raf: 0, lastPos: null,
   skin: null, w: null, recFrame: -1, patchCol: null,   // export prep: skinned game mesh + per-vertex sim weight
+  game: null,                                         // game cloth result {hdr, pos (F*M*3), key}
 };
+
+const gameKey = () => `${$('rt-lo').value}/${$('rt-hi').value}/${$('rt-maxd').value}`;
+
+function gameInfo() {
+  const g = R.game;
+  $('rt-gsim').disabled = !skinOk();
+  if (!g) return;
+  const h = g.hdr;
+  $('rt-gsim-info').textContent = (g.key !== gameKey() ? '(sliders changed: simulate again) ' : '') +
+    `${h.dynamic}/${h.particles} simulated vertices, ${h.frames} frames in ${(h.ms / 1000).toFixed(1)} s · ` +
+    `strain avg ${(h.avg_strain * 100).toFixed(1)}%, inside body ${(h.penetration_frac * 100).toFixed(1)}%`;
+}
+
+function requestGame() {
+  if (!skinOk()) return;
+  $('rt-gsim').disabled = true;
+  $('rt-gsim-info').textContent = 'simulating...';
+  R.pendingKey = gameKey();
+  document.dispatchEvent(new CustomEvent('tailor:simcmd', { detail: {
+    cmd: 'game_sim', lo_cm: +$('rt-lo').value, hi_cm: +$('rt-hi').value, max_dist_cm: +$('rt-maxd').value } }));
+}
+
+async function onGame(m) {
+  if (m.error) { $('rt-gsim-info').textContent = m.error; $('rt-gsim').disabled = !skinOk(); return; }
+  if (m.state === 'progress') { $('rt-gsim-info').textContent = `simulating frame ${m.frame} / ${m.frames}...`; return; }
+  try {
+    const r = await fetch('/api/skin/' + m.token);
+    if (!r.ok) throw new Error(r.status + ' ' + (await r.text()));
+    const buf = await r.arrayBuffer();
+    const hlen = new DataView(buf).getUint32(0, true);
+    const hdr = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hlen)));
+    R.game = { hdr, pos: new Float32Array(buf, 4 + hlen, hdr.frames * hdr.mcount * 3), key: R.pendingKey };
+    $('rt-motion').value = 'game';
+    gameInfo();
+    if (!$('frame').disabled) $('frame').dispatchEvent(new Event('input'));
+  } catch (e) { $('rt-gsim-info').textContent = 'game cloth error: ' + e; }
+  $('rt-gsim').disabled = !skinOk();
+}
 
 function parseSkin(buf) {
   const hlen = new DataView(buf).getUint32(0, true);
@@ -135,13 +174,12 @@ function pose(pos, recFrame) {
     const a = 3 * idx[3 * m], b = 3 * idx[3 * m + 1], c = 3 * idx[3 * m + 2], w0 = bw[3 * m], w1 = bw[3 * m + 1], w2 = bw[3 * m + 2];
     for (let k = 0; k < 3; k++) P[3 * m + k] = w0 * pos[a + k] + w1 * pos[b + k] + w2 * pos[c + k];
   }
-  // recorded clip frame + skin: skinned + weight x (simulated - skinned)
+  // recorded clip frame: the game cloth simulation, or the plain skinning, instead of the high-res cloth
   const mo = $('rt-motion').value;
-  if (skinOk() && R.w && recFrame >= 0 && recFrame < R.skin.F && mo !== 'sim') {
-    const S = R.skin.skinned, base = recFrame * M * 3, w = R.w;
-    for (let m = 0; m < M; m++) {
-      const t = mo === 'skin' ? 0 : w[m];
-      for (let k = 0; k < 3; k++) { const s = S[base + 3 * m + k]; P[3 * m + k] = s + t * (P[3 * m + k] - s); }
+  if (skinOk() && recFrame >= 0 && recFrame < R.skin.F) {
+    if (mo === 'skin') P.set(R.skin.skinned.subarray(recFrame * M * 3, (recFrame + 1) * M * 3));
+    else if (mo === 'game' && R.game && R.game.hdr.mcount === M && recFrame < R.game.hdr.frames) {
+      P.set(R.game.pos.subarray(recFrame * M * 3, (recFrame + 1) * M * 3));
     }
   }
   // smooth vertex normals (area weighted) -> lift
@@ -213,6 +251,8 @@ async function onSkin(m) {
     const r = await fetch('/api/skin/' + m.token);
     if (!r.ok) throw new Error(r.status + ' ' + (await r.text()));
     R.skin = parseSkin(await r.arrayBuffer());
+    R.game = null; $('rt-gsim-info').textContent = 'skinned: simulate the game cloth';
+    gameInfo();
     const h = R.skin.hdr;
     $('rt-skin-info').textContent = `${h.clip}${h.in_place ? ' (in place)' : ''}: ${h.mcount} vertices x ${h.frames} frames, ` +
       `${h.influences} bones max · ${h.ms.toFixed(0)} ms`;
@@ -327,8 +367,11 @@ export const Retopo = {
     });
     $('rt-skin').onclick = requestSkin;
     document.addEventListener('tailor:skin', (e) => onSkin(e.detail));
-    $('rt-lo').oninput = updateWeights;
-    $('rt-hi').oninput = updateWeights;
+    $('rt-lo').oninput = () => { updateWeights(); gameInfo(); };
+    $('rt-hi').oninput = () => { updateWeights(); gameInfo(); };
+    $('rt-maxd').oninput = () => { $('rt-maxdval').textContent = $('rt-maxd').value + ' cm'; gameInfo(); };
+    $('rt-gsim').onclick = requestGame;
+    document.addEventListener('tailor:gamesim', (e) => onGame(e.detail));
     $('rt-motion').onchange = repose;
     $('rt-wcol').onchange = recolor;
     $('rt-play').onclick = () => { $('play').click(); syncPlay(); };
@@ -337,6 +380,7 @@ export const Retopo = {
     document.addEventListener('tailor:recorded', () => {
       // a new recording / reset: the skin measured the old one
       if (R.skin) { R.skin = null; R.w = null; updateWeights(); $('rt-skin-info').textContent = 'recording changed: skin again'; }
+      R.game = null; $('rt-gsim-info').textContent = ''; $('rt-gsim').disabled = true;
       setTimeout(syncPlay, 0);
     });
     document.addEventListener('tailor:tab', (e) => {

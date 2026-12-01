@@ -2,7 +2,11 @@
 gets from that skinning. That distance decides per game vertex how much is skinned vs simulated in the game.
 
 Weights: each game vertex copies the weights of its nearest body vertex in the bind (rest A-pose, where the cloth was
-draped), smoothed over the game mesh, top 4 influences, normalised (what game engines take)."""
+draped), smoothed over the game mesh, top 4 influences, normalised (what game engines take).
+
+Game cloth: the same Rust solver (`GarmentSet.game_simulation`) on the game mesh, driven like an engine's cloth: weight 0
+vertices follow the skinning, the others are simulated within max distance (weight x max_dist) of their skinned
+position."""
 from __future__ import annotations
 
 import json
@@ -73,6 +77,48 @@ def skin_retopo(rt, x0: np.ndarray, frames: list, mats: np.ndarray, pkg: dict, n
         dev_mean += d / F
     dev_s = smooth(dev, edges, SMOOTH_DEV).astype(np.float32)
     return {"bind": bind, "jidx": jidx, "jw": jw, "dev": dev_s, "dev_raw": dev, "dev_mean": dev_mean, "skinned": skinned}
+
+
+def sim_weight(dev: np.ndarray, lo: float, hi: float) -> np.ndarray:
+    """0 below lo (skinned), 1 from hi (simulated), smoothstep in between (same as the browser)."""
+    t = np.clip((dev - lo) / max(hi - lo, 1e-5), 0, 1)
+    return (t * t * (3 - 2 * t)).astype(np.float32)
+
+
+def game_sim(gs, rt, sk: dict, weight: np.ndarray, mats: np.ndarray, fps: float, body, max_dist: float,
+             params: dict | None = None, warm_frames: int = 30, cell: float = 0.015, progress=None):
+    """Game cloth over the clip frames of the skin, with the Rust solver on the game mesh: (F, M, 3) positions + info.
+    Sim frames at 60 Hz (2 per 30 fps clip frame), body SDF baked per clip frame, skinned anchors blended in between."""
+    S = sk["skinned"]
+    F = len(S)
+    md = (weight * max_dist).astype(np.float32)
+    md[weight <= 1e-3] = 0.0                                     # pinned: follows the skinning exactly
+    sdf_prev = body.bake_sdf(body.pose(mats[0]), cell, 0.05)
+    sim = gs.game_simulation(rt, S[0], sdf_prev, json.dumps(params or {}))
+    sim.set_anchors(S[0], S[0], md)
+    sim.set_body(sdf_prev)
+    sim.step(warm_frames)                                        # settle on the first frame (0.5 s)
+    sub = max(1, round(60 / fps))
+    out = np.empty_like(S)
+    out[0] = sim.positions()
+    for f in range(1, F):
+        sdf = body.bake_sdf(body.pose(mats[f]), cell, 0.05)
+        sim.set_body_velocity(((S[f] - S[f - 1]) * fps).astype(np.float32))   # the skin carries the cloth by friction
+        for i in range(sub):
+            a = S[f - 1] + (S[f] - S[f - 1]) * (i / sub)
+            b = S[f - 1] + (S[f] - S[f - 1]) * ((i + 1) / sub)
+            sim.set_body(sdf_prev, sdf, i / sub, (i + 1) / sub)
+            sim.set_anchors(a, b, md)
+            sim.step(1)
+        sdf_prev = sdf
+        out[f] = sim.positions()
+        if progress and f % 10 == 0:
+            progress(f, F)
+    st = sim.stats()
+    info = {"particles": int(sim.n_particles), "dynamic": int((md > 0).sum()),
+            "avg_strain": float(st["avg_strain"]), "max_strain": float(st["max_strain"]),
+            "penetration_frac": float(st["penetration_frac"]), "substeps": int(st["substeps"])}
+    return out, info
 
 
 def payload(sk: dict, extra: dict) -> bytes:

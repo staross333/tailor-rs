@@ -106,6 +106,11 @@ pub struct SolverArrays {
     /// velocity of the body surface under each particle (animated body; empty = static body): friction acts relative
     /// to it, so a moving body carries the cloth resting on it
     pub body_vel: Vec<Vec3>,
+    /// game cloth (engine style): kinematic anchor per particle blended from `anchor_a` to `anchor_b` with the body
+    /// blend; particles with w = 0 follow it exactly, the others stay within `max_dist` of it. Empty = off.
+    pub anchor_a: Vec<Vec3>,
+    pub anchor_b: Vec<Vec3>,
+    pub max_dist: Vec<f32>,
     pub bound: Vec<f32>,
     pub impulse: Vec<Vec3>,
     pub corner_w: Vec<Vec4>,
@@ -441,6 +446,9 @@ impl SolverArrays {
             d_tri: (0..nt.max(1)).map(|_| AtomicU32::new(0)).collect(),
             xq: inp.x.clone(),
             body_vel: Vec::new(),
+            anchor_a: Vec::new(),
+            anchor_b: Vec::new(),
+            max_dist: Vec::new(),
             bound: vec![0.0; n],
             impulse: vec![Vec3::ZERO; n * k],
             corner_w: vec![Vec4::ZERO; n * k],

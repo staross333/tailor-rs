@@ -295,11 +295,26 @@ fn sign0(v: f32) -> f32 {
 
 // ------------------------------------------------------------------------------------------------ vertex job
 fn vertex_pass(a: &mut SolverArrays, p: &StepParams, body: &BodyField, bt: f32, h: f32, finish: bool, predict: bool, use_bound: bool) {
-    let SolverArrays { x, v, x_prev, normals, w, friction, thickness, damping, drag, plane, xq, bound, body_vel, .. } = a;
-    let (normals, w, friction, thickness, damping, drag, plane, xq, bound, body_vel) =
-        (&*normals, &*w, &*friction, &*thickness, &*damping, &*drag, &*plane, &*xq, &*bound, &*body_vel);
+    let SolverArrays { x, v, x_prev, normals, w, friction, thickness, damping, drag, plane, xq, bound, body_vel, anchor_a, anchor_b, max_dist, .. } = a;
+    let (normals, w, friction, thickness, damping, drag, plane, xq, bound, body_vel, anchor_a, anchor_b, max_dist) =
+        (&*normals, &*w, &*friction, &*thickness, &*damping, &*drag, &*plane, &*xq, &*bound, &*body_vel, &*anchor_a, &*anchor_b, &*max_dist);
+    let anchored = !anchor_a.is_empty();
+    // anchors move with the body blend: (bt - t0) / (t1 - t0) of the way from a to b; at the end of the coming substep
+    // for the prediction (pinned particles are placed there)
+    let span = body.t1 - body.t0;
+    let frac = |t: f32| if span.abs() > 1e-9 { ((t - body.t0) / span).clamp(0.0, 1.0) } else { 1.0 };
+    let (f_now, f_next) = (frac(bt), frac(bt + span / p.substeps as f32));
     x.par_iter_mut().zip(v.par_iter_mut()).zip(x_prev.par_iter_mut()).enumerate().for_each(|(i, ((xi_ref, vi_ref), xpi_ref))| {
         let wi = w[i];
+        if anchored && finish && wi > 0.0 {
+            // max distance from the skinned position (engine "max distance" / Unity Cloth constraint sphere)
+            let t = anchor_a[i].lerp(anchor_b[i], f_now);
+            let d = *xi_ref - t;
+            let l = d.length();
+            if l > max_dist[i] {
+                *xi_ref = t + d * (max_dist[i] / l.max(1e-9));
+            }
+        }
         if finish {
             if wi <= 0.0 {
                 *vi_ref = Vec3::ZERO;
@@ -352,6 +367,9 @@ fn vertex_pass(a: &mut SolverArrays, p: &StepParams, body: &BodyField, bt: f32, 
             let xi = *xi_ref;
             *xpi_ref = xi;
             if wi <= 0.0 {
+                if anchored {
+                    *xi_ref = anchor_a[i].lerp(anchor_b[i], f_next);   // skinned: follows the bones
+                }
                 return;
             }
             let mut vel = *vi_ref + p.gravity * h;

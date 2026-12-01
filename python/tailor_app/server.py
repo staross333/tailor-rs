@@ -888,6 +888,8 @@ class SimWorker(threading.Thread):
                 self.msgs.append({"type": "rec", "state": "reset"})
             elif cmd == "skin":
                 self._skin(float(c.get("retopo_spacing", 2.5)))
+            elif cmd == "game_sim":
+                self._game_sim(c)
             elif cmd == "rec_frame":
                 r = self.rec
                 if r is not None and r["frames"]:
@@ -981,15 +983,35 @@ class SimWorker(threading.Thread):
         rt = rt_mod.build(gs, retopo_spacing)
         mats = get_clip(self.job, r["clip"], r["in_place"])["mats"]
         sk = skin_mod.skin_retopo(rt, r["x0"], r["frames"], mats, get_entry(self.job)["pkg"], nearest_vertex)
-        token = f"{id(self):x}-{self._seq}"
+        self.skin = {"rt": rt, "sk": sk, "rec": r, "retopo_spacing": retopo_spacing}
+        token = _store_blob("skin", None)
         extra = {"token": token, "clip": r["clip"], "in_place": r["in_place"], "fps": r["fps"],
                  "retopo_spacing": retopo_spacing, "ms": (time.perf_counter() - t0) * 1000}
-        with _lock:
-            _skins.clear()                                 # one at a time (a few MB)
-            _skins[token] = skin_mod.payload(sk, extra)
+        _store_blob("skin", skin_mod.payload(sk, extra), token)
         msg = json.loads(_skins[token][4:4 + struct.unpack("<I", _skins[token][:4])[0]])
         msg["type"] = "skin"
         self.msgs.append(msg)
+
+    def _game_sim(self, c: dict):
+        """Engine-style cloth on the game mesh: skinned vertices pinned, the others simulated within max distance."""
+        from . import skin as skin_mod
+        g = getattr(self, "skin", None)
+        if g is None or g["rec"] is not self.rec:
+            raise ValueError("skin to body first")
+        t0 = time.perf_counter()
+        sk, r = g["sk"], g["rec"]
+        w = skin_mod.sim_weight(sk["dev"], float(c.get("lo_cm", 2)) / 100, float(c.get("hi_cm", 6)) / 100)
+        mats = get_clip(self.job, r["clip"], r["in_place"])["mats"]
+        prog = lambda f, F: self.msgs.append({"type": "game_sim", "state": "progress", "frame": f, "frames": F})
+        gs, _ = build_cached(self.req)
+        pos, info = skin_mod.game_sim(gs, g["rt"], sk, w, mats, r["fps"], get_entry(self.job)["body"],
+                                      float(c.get("max_dist_cm", 10)) / 100, progress=prog)
+        hdr = {"mcount": int(pos.shape[1]), "frames": int(pos.shape[0]), "ms": (time.perf_counter() - t0) * 1000,
+               "retopo_spacing": g["retopo_spacing"], **info}
+        hb = json.dumps(hdr).encode()
+        hb += b" " * (-len(hb) % 4)
+        token = _store_blob("game", struct.pack("<I", len(hb)) + hb + np.ascontiguousarray(pos, "<f4").tobytes())
+        self.msgs.append({"type": "game_sim", "state": "done", "token": token, **hdr})
 
     def _rec_finish(self, stopped: bool, analyse: bool = True):
         r = self.rec
@@ -1120,6 +1142,21 @@ def retopo_route(req: RetopoReq):
 
 
 _skins: dict[str, bytes] = {}
+_blob_n = 0
+
+
+def _store_blob(kind: str, data, token: str | None = None) -> str:
+    """Keep one result per kind ("skin", "game"; a few MB each) for GET /api/skin/{token}. data=None only reserves a token."""
+    global _blob_n
+    with _lock:
+        if token is None:
+            _blob_n += 1
+            token = f"{kind}-{_blob_n}"
+        if data is not None:
+            for k in [k for k in _skins if k.startswith(kind + "-")]:
+                del _skins[k]
+            _skins[token] = data
+    return token
 
 
 @app.get("/api/skin/{token}")
