@@ -1,8 +1,0 @@
-[["base", {}, {}],
- ["ua17", {"underarm_y": 17.0}, {}],
- ["ua16", {"underarm_y": 16.0}, {}],
- ["ua15", {"underarm_y": 15.0}, {}],
- ["ua14", {"underarm_y": 14.0}, {}],
- ["ua16 nw10", {"underarm_y": 16.0}, {"neckWidth": 10}],
- ["ua15 nw10", {"underarm_y": 15.0}, {"neckWidth": 10}],
- ["ua14 nw10", {"underarm_y": 14.0}, {"neckWidth": 10}]]
