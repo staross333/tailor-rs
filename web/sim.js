@@ -25,6 +25,7 @@ function buttons() {
   $('sim-reset').disabled = !S.ready || R.active;
   $('rec-start').disabled = !S.ready || R.active || !$('clip').value;
   $('rec-stop').disabled = !R.active;
+  $('rec-reset').disabled = !S.ready;
 }
 
 // ---------- M5: cloth recording over a clip ----------
@@ -34,17 +35,27 @@ function onRec(m) {
   if (m.state === 'start') {
     Object.assign(R, { active: true, clip: m.clip, inPlace: m.in_place, frames: 0, done: false, dev: null });
     $('rec-dev-info').textContent = '';
+    document.dispatchEvent(new CustomEvent('tailor:recorded', { detail: null }));   // body back to the A-pose, no playback
     $('rec-info').textContent = `recording ${m.clip}: ${m.lead} lead-in keys + ${m.frames} frames` +
       (m.phase !== 'live' ? ` (warning: drape phase is "${m.phase}", not live yet)` : '');
   } else if (m.state === 'progress') {
     const pct = (100 * m.key / m.keys).toFixed(0);
+    const phase = m.clip_frame >= 0 ? `clip frame ${m.clip_frame}` : m.lead_t < 1 ? 'transition from the A-pose' : 'settling at the clip start';
     $('rec-info').textContent = `recording ${R.clip}: key ${m.key}/${m.keys} (${pct}%) · ${m.ms.toFixed(0)} ms/key ` +
-      `(body SDF ${m.bake_ms.toFixed(0)} ms)` + (m.clip_frame < 0 ? ' · lead-in' : ` · clip frame ${m.clip_frame}`);
+      `(body SDF ${m.bake_ms.toFixed(0)} ms) · ${phase}`;
     if (m.clip_frame >= 0) document.dispatchEvent(new CustomEvent('tailor:showframe', { detail: { f: m.clip_frame } }));
+    else document.dispatchEvent(new CustomEvent('tailor:leadpose', { detail: { t: m.lead_t } }));
+  } else if (m.state === 'reset') {
+    Object.assign(R, { active: false, done: false, frames: 0, dev: null, devOn: false });
+    $('rec-dev').checked = false; $('rec-dev').disabled = true; $('rec-dev-info').textContent = '';
+    if (!S.strainOn) S.view.setStrain(null);
+    $('rec-info').textContent = 'reset: cloth back to its drape on the A-pose';
+    document.dispatchEvent(new CustomEvent('tailor:recorded', { detail: null }));
   } else {
     Object.assign(R, { active: false, done: m.frames > 0, frames: m.frames });
     $('rec-info').textContent = `${m.state === 'done' ? 'recorded' : 'stopped'}: ${R.clip}${R.inPlace ? ' (in place)' : ''}, ` +
-      `${m.frames} frames in ${m.seconds.toFixed(0)} s. Play / scrub in the Animation section above.`;
+      `${m.frames} frames in ${m.seconds.toFixed(0)} s. Play / scrub in the Animation section above; Reset to go back to the drape.`;
+    document.dispatchEvent(new CustomEvent('tailor:recorded', { detail: { clip: R.clip, inPlace: R.inPlace, frames: m.frames } }));
   }
   buttons();
 }
@@ -187,11 +198,16 @@ export const Sim = {
       send({ cmd: 'record', clip: $('clip').value, in_place: $('inplace').checked, seconds: +$('rec-sec').value });
     };
     $('rec-stop').onclick = () => send({ cmd: 'rec_stop' });
+    $('rec-reset').onclick = () => { send({ cmd: 'pause' }); S.running = false; send({ cmd: 'rec_reset' }); buttons(); };
     $('rec-dev').onchange = () => {
       R.devOn = $('rec-dev').checked;
       if (R.devOn && R.dev) S.view.setStrain(R.dev); else if (!S.strainOn) S.view.setStrain(null);
     };
     $('clip').addEventListener('change', buttons);
+    // another clip: show the drape again (pause publishes the live positions, which are back on the A-pose after a recording)
+    const clipChanged = () => { if (R.done && !R.active && S.ready && !S.running) send({ cmd: 'pause' }); };
+    $('clip').addEventListener('change', clipChanged);
+    $('inplace').addEventListener('change', clipChanged);
     buttons();
     checkUnity();
   },

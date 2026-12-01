@@ -62,7 +62,10 @@ const S = {
 const A = {                       // animation
   clip: '', inPlace: false, meta: null, frames: [], loaded: 0, token: 0,
   playing: false, frame: 0, playStart: 0, fpsCount: 0, fpsT0: performance.now(), shownFps: 0,
+  rec: null,                      // recorded cloth {clip, inPlace, frames}: playback only exists for a recording
 };
+// frames that can be played: the recorded ones of the selected clip (the body alone, without its cloth, is useless)
+const playable = () => (A.meta && A.rec && A.rec.clip === A.clip && A.rec.inPlace === A.inPlace ? Math.min(A.rec.frames, A.meta.frames) : 0);
 let clothMesh = null;
 let clothGeo = null;
 
@@ -75,7 +78,7 @@ function animate() {
   requestAnimationFrame(animate);
   if (A.playing && A.meta) {
     const now = performance.now();
-    const F = A.meta.frames, fps = A.meta.fps;
+    const F = Math.max(1, playable()), fps = A.meta.fps;
     const f = Math.floor(((now - A.playStart) / 1000) * fps) % F;
     if (f !== A.frame) {
       if (A.frames[f]) { A.frame = f; showFrame(f); }
@@ -219,7 +222,7 @@ $('showparts').onchange = applyColors;
 
 // ---------- animation ----------
 function resetAnimation() {
-  A.token++; A.playing = false; A.meta = null; A.frames = []; A.loaded = 0; A.frame = 0; A.clip = '';
+  A.token++; A.playing = false; A.meta = null; A.frames = []; A.loaded = 0; A.frame = 0; A.clip = ''; A.rec = null;
   $('clip').value = '';
   $('play').textContent = 'Play'; $('play').disabled = true;
   $('frame').disabled = true; $('frame').max = 0; $('frame').value = 0; $('framelbl').textContent = '0 / 0';
@@ -243,7 +246,7 @@ function showFrame(f) {
   g.attributes.position.array.set(fr.subarray(0, n)); g.attributes.position.needsUpdate = true;
   g.attributes.normal.array.set(fr.subarray(n, 2 * n)); g.attributes.normal.needsUpdate = true;
   $('frame').value = f;
-  $('framelbl').textContent = `${f} / ${A.meta.frames - 1}`;
+  $('framelbl').textContent = `${f} / ${Math.max(0, playable() - 1)}`;
   A.fpsCount++;
   document.dispatchEvent(new CustomEvent('tailor:animframe', { detail: { clip: A.clip, inPlace: A.inPlace, f } }));
   return true;
@@ -259,8 +262,41 @@ document.addEventListener('tailor:showframe', (e) => {
     const fr = A.frames[f], n = S.vcount * 3, g = S.bodyMesh.geometry;
     g.attributes.position.array.set(fr.subarray(0, n)); g.attributes.position.needsUpdate = true;
     g.attributes.normal.array.set(fr.subarray(n, 2 * n)); g.attributes.normal.needsUpdate = true;
-    $('frame').value = f; $('framelbl').textContent = `${f} / ${A.meta.frames - 1}`;
+    $('frame').value = f; $('framelbl').textContent = `clip frame ${f}`;
   }
+});
+
+// ... and through the transition from the rest A-pose into clip frame 0 before that (t = 0..1; latest request wins)
+let leadBusy = false, leadWant = null;
+document.addEventListener('tailor:leadpose', async (e) => {
+  leadWant = e.detail.t;
+  if (leadBusy || !A.clip || !S.bodyMesh) return;
+  leadBusy = true;
+  try {
+    while (leadWant !== null) {
+      const t = leadWant; leadWant = null;
+      const clip = A.clip;
+      const r = await fetch(`/api/anim/${S.job}/${clip}/0?in_place=${A.inPlace ? 1 : 0}&lead=${t >= 1 ? -1 : t}`);
+      if (!r.ok || clip !== A.clip) continue;
+      const fr = new Float32Array(await r.arrayBuffer()), n = S.vcount * 3, g = S.bodyMesh.geometry;
+      g.attributes.position.array.set(fr.subarray(0, n)); g.attributes.position.needsUpdate = true;
+      g.attributes.normal.array.set(fr.subarray(n, 2 * n)); g.attributes.normal.needsUpdate = true;
+      $('framelbl').textContent = t >= 1 ? 'at clip start' : `A-pose -> clip ${(t * 100).toFixed(0)}%`;
+    }
+  } finally { leadBusy = false; }
+});
+
+// sim.js: a recording finished (frames > 0) / was reset (null)
+function playButtons() {
+  const F = playable();
+  $('play').disabled = !F; $('frame').disabled = !F;
+  $('frame').max = Math.max(0, F - 1);
+  if (!F) { A.playing = false; $('play').textContent = 'Play'; }
+}
+document.addEventListener('tailor:recorded', (e) => {
+  A.rec = e.detail && e.detail.frames > 0 ? e.detail : null;
+  playButtons();
+  if (!A.rec) { A.frame = 0; $('frame').value = 0; $('framelbl').textContent = '0 / 0'; restoreRest(); }
 });
 
 function updateAnimInfo() {
@@ -294,7 +330,9 @@ async function selectClip() {
     if (tok !== A.token) return;
     A.meta = meta;
     A.frames = new Array(meta.frames).fill(null);
-    $('frame').max = meta.frames - 1; $('frame').value = 0; $('frame').disabled = false; $('play').disabled = false;
+    if (!playable()) restoreRest();   // no cloth recorded for this clip: the body stays in the A-pose the cloth is draped on
+    $('frame').value = 0;
+    playButtons();
     updateAnimInfo();
     prefetch(tok);
   } catch (e) {
@@ -316,7 +354,7 @@ async function prefetch(tok) {
       if (!r.ok) throw new Error(`frame ${f}: ${r.status}`);
       A.frames[f] = new Float32Array(await r.arrayBuffer());
       A.loaded++;
-      if (f === A.frame && !A.playing) showFrame(f);
+      if (f === A.frame && !A.playing && playable()) showFrame(f);   // else the body stays in the pose the cloth is on
       if (f % 8 === 0) updateAnimInfo();
     }
   };
@@ -331,13 +369,13 @@ async function prefetch(tok) {
 $('clip').onchange = selectClip;
 $('inplace').onchange = () => { if ($('clip').value) selectClip(); };
 $('play').onclick = () => {
-  if (!A.meta) return;
+  if (!playable()) return;
   A.playing = !A.playing;
   $('play').textContent = A.playing ? 'Pause' : 'Play';
   if (A.playing) { A.playStart = performance.now() - (A.frame / A.meta.fps) * 1000; A.fpsCount = 0; A.fpsT0 = performance.now(); }
 };
 $('frame').oninput = () => {
-  if (!A.meta) return;
+  if (!playable()) return;
   A.playing = false; $('play').textContent = 'Play';
   A.frame = +$('frame').value;
   showFrame(A.frame);

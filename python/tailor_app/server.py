@@ -223,14 +223,15 @@ def anim_meta(job: str, clip: str, in_place: str = "0"):
 
 
 @app.get("/api/anim/{job}/{clip}/{frame}")
-def anim_frame(job: str, clip: str, frame: int, in_place: str = "0"):
+def anim_frame(job: str, clip: str, frame: int, in_place: str = "0", lead: float = -1.0):
+    """lead in [0, 1): the transition from the rest pose into `frame` (what the cloth recorder simulates first)."""
     ent = get_entry(job)
     mats = get_clip(job, clip, _flag(in_place))["mats"]
     if not 0 <= frame < len(mats):
         raise HTTPException(404, f"frame {frame} out of range 0..{len(mats) - 1}")
     body = ent["body"]
     t0 = time.perf_counter()
-    pos = body.pose(mats[frame])
+    pos = body.pose(lead_mats(ent["pkg"], mats[frame], lead) if 0 <= lead < 1 else mats[frame])
     nrm = body.normals(pos)
     ms = (time.perf_counter() - t0) * 1000
     payload = np.ascontiguousarray(pos, dtype="<f4").tobytes() + np.ascontiguousarray(nrm, dtype="<f4").tobytes()
@@ -725,6 +726,38 @@ def nearest_vertex(pts: np.ndarray, verts: np.ndarray) -> np.ndarray:
     return near
 
 
+def lead_mats(pkg: dict, m0: np.ndarray, t: float) -> np.ndarray:
+    """Skinning matrices between the rest pose (identity) and `m0` (J,4,4) at t in [0, 1]: each joint rotates by the
+    fraction t of its rotation (about its own bind position) while that position moves linearly, so limbs swing instead of
+    shrinking through each other like a vertex lerp would."""
+    m0 = m0.astype(np.float64)
+    R = m0[:, :3, :3]
+    pb = pkg["bind_world"][:, :3, 3].astype(np.float64)                      # joint at bind
+    pw = np.einsum("jab,jb->ja", R, pb) + m0[:, :3, 3]                      # same joint in pose m0
+    # rotation -> quaternion (copysign method), then scale the angle by t
+    tr = R[:, 0, 0] + R[:, 1, 1] + R[:, 2, 2]
+    w = 0.5 * np.sqrt(np.maximum(0.0, 1 + tr))
+    x = 0.5 * np.sqrt(np.maximum(0.0, 1 + R[:, 0, 0] - R[:, 1, 1] - R[:, 2, 2])) * np.sign(R[:, 2, 1] - R[:, 1, 2])
+    y = 0.5 * np.sqrt(np.maximum(0.0, 1 - R[:, 0, 0] + R[:, 1, 1] - R[:, 2, 2])) * np.sign(R[:, 0, 2] - R[:, 2, 0])
+    z = 0.5 * np.sqrt(np.maximum(0.0, 1 - R[:, 0, 0] - R[:, 1, 1] + R[:, 2, 2])) * np.sign(R[:, 1, 0] - R[:, 0, 1])
+    v = np.stack([x, y, z], 1)
+    s = np.linalg.norm(v, axis=1)
+    ang = 2 * np.arctan2(s, w) * t
+    ax = v / np.maximum(s, 1e-12)[:, None]
+    qw, qv = np.cos(ang / 2), ax * np.sin(ang / 2)[:, None]
+    qx, qy, qz = qv[:, 0], qv[:, 1], qv[:, 2]
+    Rt = np.stack([
+        np.stack([1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)], 1),
+        np.stack([2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)], 1),
+        np.stack([2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)], 1)], 1)
+    p = pb + (pw - pb) * t
+    out = np.zeros_like(m0)
+    out[:, :3, :3] = Rt
+    out[:, :3, 3] = p - np.einsum("jab,jb->ja", Rt, pb)
+    out[:, 3, 3] = 1
+    return out.astype(np.float32)
+
+
 def cloth_deviation(job: str, frames: list, mats: np.ndarray) -> np.ndarray:
     """How far each cloth particle moves away from where plain skinning would put it during the clip. Reference = the
     first recorded clip frame (after the lead-in from the rest A-pose, which is a pose change, not cloth motion): each
@@ -828,6 +861,11 @@ class SimWorker(threading.Thread):
                 self._publish()
                 self._stats()
             elif cmd == "reset":
+                if self.rec is not None and not self.rec["done"]:
+                    self._rec_finish(stopped=True, analyse=False)
+                if self.rec is not None:
+                    self.rec = None
+                    self.msgs.append({"type": "rec", "state": "reset"})
                 self.sim.reset()
                 self._publish()
                 self._stats()
@@ -840,6 +878,14 @@ class SimWorker(threading.Thread):
             elif cmd == "rec_stop":
                 if self.rec is not None and not self.rec["done"]:
                     self._rec_finish(stopped=True)
+            elif cmd == "rec_reset":
+                # drop the recording: back to the drape on the rest pose (live simulation can continue from there)
+                if self.rec is not None and not self.rec["done"]:
+                    self._rec_finish(stopped=True, analyse=False)
+                self.rec = None
+                self._publish()
+                self._stats()
+                self.msgs.append({"type": "rec", "state": "reset"})
             elif cmd == "rec_frame":
                 r = self.rec
                 if r is not None and r["frames"]:
@@ -859,7 +905,8 @@ class SimWorker(threading.Thread):
             self.msgs.append({"type": "error", "message": f"{cmd}: {detail}"})
 
     # ---- M5: recording the drape over an animation clip
-    LEAD_KEYS = 30          # 1 s blend from the rest pose (the drape) into the first clip frame
+    TRANS_KEYS = 30         # 1 s transition from the rest A-pose (where the cloth was draped) into the first clip frame
+    LEAD_KEYS = 45          # ... then 0.5 s holding that frame so the cloth settles before the clip starts
     REC_CELL = 0.015        # body SDF per key (m): coarse is enough to see what moves, and fast
     REC_SECONDS = 3.0       # default clip length recorded (CPU solver: keep it short)
 
@@ -875,16 +922,19 @@ class SimWorker(threading.Thread):
         self.msgs.append({"type": "rec", "state": "start", "clip": clip, "in_place": in_place, "keys": self.rec["keys"],
                           "lead": self.LEAD_KEYS, "frames": n, "phase": self.sim.phase})
 
+    def _lead_t(self, k: int) -> float:
+        """Transition weight of key k (eased; 1 = clip frame 0, held for the HOLD keys before the clip starts)."""
+        t = min(1.0, k / self.TRANS_KEYS)
+        return t * t * (3 - 2 * t)
+
     def _key_pose(self, k: int):
         ent = get_entry(self.job)
         r = self.rec
         mats = get_clip(self.job, r["clip"], r["in_place"])["mats"]
         if k >= r["lead"]:
             return ent["body"].pose(mats[k - r["lead"]])
-        t = k / r["lead"]
-        t = t * t * (3 - 2 * t)
-        rest = ent["pkg"]["verts"]
-        return (rest + (ent["body"].pose(mats[0]) - rest) * t).astype(np.float32)
+        t = self._lead_t(k)
+        return ent["body"].pose(mats[0] if t >= 1 else lead_mats(ent["pkg"], mats[0], t))
 
     def _rec_step(self):
         """One key interval: bake the next body pose, simulate the 2 frames (60 Hz) that blend into it, keep the frame."""
@@ -909,7 +959,7 @@ class SimWorker(threading.Thread):
         if r["k"] >= r["lead"]:
             r["frames"].append(self.sim.frame_bytes())
         self._publish()
-        msg = {"type": "rec", "state": "progress", "key": r["k"], "keys": r["keys"],
+        msg = {"type": "rec", "state": "progress", "key": r["k"], "keys": r["keys"], "lead_t": self._lead_t(r["k"]),
                "clip_frame": r["k"] - r["lead"], "bake_ms": bake_ms, "ms": (time.perf_counter() - t0) * 1000}
         if r["k"] % 30 == 0:
             msg["stats"] = self.sim.stats()
@@ -917,7 +967,7 @@ class SimWorker(threading.Thread):
         if r["k"] >= r["keys"] - 1:
             self._rec_finish(stopped=False)
 
-    def _rec_finish(self, stopped: bool):
+    def _rec_finish(self, stopped: bool, analyse: bool = True):
         r = self.rec
         r["done"] = True
         self._stats()                                   # end of the clip (against the posed body)
@@ -927,7 +977,7 @@ class SimWorker(threading.Thread):
         self.sim.set_positions(r["x0"])
         self.msgs.append({"type": "rec", "state": "stopped" if stopped else "done", "frames": len(r["frames"]),
                           "seconds": time.perf_counter() - r["t0"]})
-        if r["frames"]:
+        if r["frames"] and analyse:
             dev = cloth_deviation(self.job, r["frames"], get_clip(self.job, r["clip"], r["in_place"])["mats"])
             r["dev"] = dev
             self.msgs.append({"type": "deviation", "dev_cm": np.round(dev * 100, 2).tolist(),
