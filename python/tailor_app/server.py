@@ -1097,7 +1097,15 @@ def retopo_route(req: RetopoReq):
 
 @app.get("/")
 def index():
-    return FileResponse(os.path.join(WEB_DIR, "index.html"))
+    return FileResponse(os.path.join(WEB_DIR, "index.html"), headers={"Cache-Control": "no-cache"})
 
 
-app.mount("/", StaticFiles(directory=WEB_DIR), name="web")
+class _WebFiles(StaticFiles):
+    """The page's JS modules: always revalidated (ETag -> 304), else the browser keeps running stale code after an edit."""
+    async def get_response(self, path, scope):
+        resp = await super().get_response(path, scope)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
+app.mount("/", _WebFiles(directory=WEB_DIR), name="web")
