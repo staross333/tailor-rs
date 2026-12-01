@@ -6,7 +6,7 @@ const $ = (id) => document.getElementById(id);
 const OFFSET = 0.004; // m, along the vertex normals (the wire / patch mesh sits above the cloth)
 
 const R = {
-  ctx: null, data: null, req: null, busy: false, again: false, timer: 0, seq: 0, cloth: null,
+  ctx: null, data: null, req: null, busy: false, again: false, timer: 0, seq: 0, cloth: null, active: false, stale: false,
   mesh: null, wire: null, group: null, P: null, N: null, Q: null, meshPos: null, raf: 0, lastPos: null,
 };
 
@@ -27,7 +27,8 @@ function parse(buf) {
   return { hdr, uv, tris, quads, wire, patch, pid, locIdx, locBary, gid };
 }
 
-function mode() { return $('rt-view').value; }
+// the retopo overlays (3D view + flat layout) only apply while the Retopo tab is open: elsewhere the cloth is the sim mesh
+function mode() { return R.active ? $('rt-view').value : 'off'; }
 function quadTopology() { return $('rt-topo').value === 'quad'; }
 
 function clearObjects() {
@@ -133,9 +134,12 @@ function applyView() {
 }
 
 function applyFlat() {
-  const pv = R.ctx.patternView(), on = $('rt-flat').checked;
+  const pv = R.ctx.patternView(), on = R.active && $('rt-flat').checked;
   if (!pv) return;
-  if (quadTopology()) {
+  if (!R.active) {
+    pv.setOption('retopo', false);
+    pv.setOption('mesh', $('pat-mesh').checked);
+  } else if (quadTopology()) {
     pv.setOption('mesh', $('pat-mesh').checked);
     pv.setOption('retopo', on);
   } else {
@@ -188,7 +192,7 @@ async function build() {
     if (!r.ok) throw new Error(r.status + ' ' + (await r.text()));
     const data = parse(await r.arrayBuffer());
     if (seq === R.seq && !R.again) {
-      R.data = data; R.req = base;
+      R.data = data; R.req = base; R.stale = false;
       buildObjects();
       R.ctx.patternView()?.setRetopo(maps2d());
       applyView(); applyFlat(); summary();
@@ -217,13 +221,19 @@ export const Retopo = {
     $('rt-flat').onchange = applyFlat;
     // the cloth view got positions (live sim / recording / arranged start): pose the game mesh with them
     document.addEventListener('tailor:clothpos', (e) => { if (R.group && R.group.visible) poseSoon(e.detail.pos); });
+    document.addEventListener('tailor:tab', (e) => {
+      R.active = e.detail.tab === 'retopo';
+      if (R.active && quadTopology() && (R.stale || !R.data)) schedule(0);
+      applyView(); applyFlat();
+    });
   },
   /** A new arranged garment mesh was built (or null): rebuild the retopo for it. */
   onMesh(m) {
     if (!m) { R.data = null; clearObjects(); R.ctx.patternView()?.setRetopo({}); summary(); return; }
     // the meshes of the cloth view are new objects: keep our visibility rules
     R.cloth = null;
-    if (quadTopology()) schedule(250);
+    R.stale = true;                                   // rebuilt when the Retopo tab is (or gets) open
+    if (R.active && quadTopology()) schedule(250);
     else applyView();
     setTimeout(applyView, 0);
   },

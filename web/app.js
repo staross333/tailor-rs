@@ -96,6 +96,7 @@ for (const b of document.querySelectorAll('#tabs button')) {
   b.onclick = () => {
     for (const x of document.querySelectorAll('#tabs button')) x.classList.toggle('on', x === b);
     for (const t of document.querySelectorAll('.tab')) t.hidden = t.id !== 'tab-' + b.dataset.tab;
+    document.dispatchEvent(new CustomEvent('tailor:tab', { detail: { tab: b.dataset.tab } }));
   };
 }
 
