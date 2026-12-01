@@ -263,6 +263,35 @@ async function onSkin(m) {
   } catch (e) { $('rt-skin-info').textContent = 'skin error: ' + e; }
 }
 
+// ---- root motion (display only): in-place recordings travel along the clip's root path during playback
+const roots = { key: '', offsets: null, busy: false };
+
+async function rootOffsets(clip) {
+  const key = R.ctx.job() + '/' + clip;
+  if (roots.key === key) return roots.offsets;
+  if (roots.busy) return null;
+  roots.busy = true;
+  try {
+    const r = await fetch(`/api/anim/${R.ctx.job()}/${clip}/root`);
+    if (r.ok) { roots.offsets = (await r.json()).offsets; roots.key = key; }
+  } finally { roots.busy = false; }
+  return roots.key === key ? roots.offsets : null;
+}
+
+function setRoot(o) {
+  R.ctx.setRootOffset(o);
+  if (R.group) R.group.position.set(o[0], o[1], o[2]);
+}
+
+async function applyRoot(d) {
+  const rec = R.ctx.recording();
+  const on = R.active && $('rt-root').checked && rec && rec.inPlace && d && d.clip === rec.clip && d.inPlace;
+  if (!on) { setRoot([0, 0, 0]); return; }
+  const off = await rootOffsets(d.clip);
+  if (off && d.f < off.length && $('rt-root').checked && R.active) setRoot(off[d.f]);
+}
+let lastAnim = null;
+
 // playback = the Animate tab's (body + recorded cloth); mirrored here
 function syncPlay() {
   $('rt-play').disabled = $('play').disabled;
@@ -376,17 +405,20 @@ export const Retopo = {
     $('rt-wcol').onchange = recolor;
     $('rt-play').onclick = () => { $('play').click(); syncPlay(); };
     $('rt-frame').oninput = () => { $('frame').value = $('rt-frame').value; $('frame').dispatchEvent(new Event('input')); syncPlay(); };
-    document.addEventListener('tailor:animframe', syncPlay);
+    document.addEventListener('tailor:animframe', (e) => { syncPlay(); lastAnim = e.detail; applyRoot(lastAnim); });
+    $('rt-root').onchange = () => applyRoot(lastAnim);
     document.addEventListener('tailor:recorded', () => {
       // a new recording / reset: the skin measured the old one
       if (R.skin) { R.skin = null; R.w = null; updateWeights(); $('rt-skin-info').textContent = 'recording changed: skin again'; }
       R.game = null; $('rt-gsim-info').textContent = ''; $('rt-gsim').disabled = true;
+      lastAnim = null; setRoot([0, 0, 0]);
       setTimeout(syncPlay, 0);
     });
     document.addEventListener('tailor:tab', (e) => {
       R.active = e.detail.tab === 'retopo';
       if (R.active && quadTopology() && (R.stale || !R.data)) schedule(0);
       applyView(); applyFlat(); syncPlay();
+      applyRoot(lastAnim);                    // root motion only while this tab is open
     });
   },
   /** A new arranged garment mesh was built (or null): rebuild the retopo for it. */

@@ -732,8 +732,19 @@ const GarmentView = {
 };
 Garments.onMesh = (m) => { showGarmentMesh(m); Sim.onMesh(m); Retopo.onMesh(m); };
 Sim.init({ view: GarmentView, request: () => Garments.request() });
+// root motion (display): body, cloth and camera move by `o`; retopo.js moves its own group
+const rootOff = new THREE.Vector3();
+function setRootOffset(o) {
+  const d = new THREE.Vector3(o[0], o[1], o[2]).sub(rootOff);
+  if (S.bodyMesh) S.bodyMesh.position.set(o[0], o[1], o[2]);
+  if (d.lengthSq() === 0) return;
+  rootOff.add(d);
+  garmentGroup.position.copy(rootOff);
+  camera.position.add(d); controls.target.add(d);
+}
 Retopo.init({
   THREE, scene, request: () => Garments.request(), patternView: () => Garments.patternView(),
+  setRootOffset, recording: () => A.rec, job: () => S.job,
   cloth: () => ({ mesh: garmentMesh, wire: garmentWire, group: garmentGroup }),
   // normals follow the shown cloth: the retopo mesh sits 4 mm outside it
   positions: () => (garmentMesh ? garmentMesh.geometry.attributes.position.array : null),

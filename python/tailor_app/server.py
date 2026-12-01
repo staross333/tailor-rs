@@ -222,6 +222,14 @@ def anim_meta(job: str, clip: str, in_place: str = "0"):
     }
 
 
+@app.get("/api/anim/{job}/{clip}/root")
+def anim_root(job: str, clip: str):
+    """Root motion removed by in_place, per frame (F,3) metres: an in-place frame + this = the travelling frame."""
+    full = get_clip(job, clip, False)["mats"]
+    inp = get_clip(job, clip, True)["mats"]
+    return {"offsets": np.round(full[:, 0, :3, 3] - inp[:, 0, :3, 3], 5).tolist()}
+
+
 @app.get("/api/anim/{job}/{clip}/{frame}")
 def anim_frame(job: str, clip: str, frame: int, in_place: str = "0", lead: float = -1.0):
     """lead in [0, 1): the transition from the rest pose into `frame` (what the cloth recorder simulates first)."""
