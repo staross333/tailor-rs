@@ -104,6 +104,36 @@ pub fn sample_grad(g: &SdfGrid, p: Vec3) -> (f32, Vec3) {
     (d, if l > 1e-9 { gr / l } else { Vec3::Y })
 }
 
+/// The body collider over one frame: field `a` (start) blended into `b` (end) as the frame advances from `t0` to `t1`
+/// (fractions of the a -> b key interval). Static body: `b` = `a`.
+#[derive(Clone, Copy)]
+pub struct BodyField<'a> {
+    pub a: &'a SdfGrid,
+    pub b: &'a SdfGrid,
+    pub t0: f32,
+    pub t1: f32,
+}
+
+impl<'a> BodyField<'a> {
+    pub fn fixed(g: &'a SdfGrid) -> Self {
+        BodyField { a: g, b: g, t0: 0.0, t1: 0.0 }
+    }
+    #[inline]
+    fn sample(&self, p: Vec3, t: f32) -> (f32, Vec3) {
+        if std::ptr::eq(self.a, self.b) || t <= 0.0 {
+            return sample_grad(self.a, p);
+        }
+        if t >= 1.0 {
+            return sample_grad(self.b, p);
+        }
+        let (da, na) = sample_grad(self.a, p);
+        let (db, nb) = sample_grad(self.b, p);
+        let n = na * (1.0 - t) + nb * t;
+        let l = n.length();
+        (da + (db - da) * t, if l > 1e-9 { n / l } else { nb })
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ constraints
 #[inline(always)]
 unsafe fn solve_distance(x: XView, w: &[f32], i: u32, j: u32, rest: f32, mut alpha: f32, inv_comp: f32) {
@@ -264,7 +294,7 @@ fn sign0(v: f32) -> f32 {
 }
 
 // ------------------------------------------------------------------------------------------------ vertex job
-fn vertex_pass(a: &mut SolverArrays, p: &StepParams, sdf: &SdfGrid, h: f32, finish: bool, predict: bool, use_bound: bool) {
+fn vertex_pass(a: &mut SolverArrays, p: &StepParams, body: &BodyField, bt: f32, h: f32, finish: bool, predict: bool, use_bound: bool) {
     let SolverArrays { x, v, x_prev, normals, w, friction, thickness, damping, drag, plane, xq, bound, .. } = a;
     let (normals, w, friction, thickness, damping, drag, plane, xq, bound) =
         (&*normals, &*w, &*friction, &*thickness, &*damping, &*drag, &*plane, &*xq, &*bound);
@@ -286,7 +316,7 @@ fn vertex_pass(a: &mut SolverArrays, p: &StepParams, sdf: &SdfGrid, h: f32, fini
                     }
                 }
                 // body collision with Coulomb friction relative to the body surface
-                let (sd0, nrm) = sample_grad(sdf, pos);
+                let (sd0, nrm) = body.sample(pos, bt);
                 let sd = sd0 - thickness[i] - p.collision_margin;
                 if sd < 0.0 {
                     pos -= nrm * sd;
@@ -719,7 +749,9 @@ fn contact_apply(a: &mut SolverArrays) {
 
 // ------------------------------------------------------------------------------------------------ frame
 /// Advance one frame (`substeps` XPBD steps of `dt / substeps`).
-pub fn run_frame(a: &mut SolverArrays, p: &StepParams, sdf: &SdfGrid) {
+pub fn run_frame(a: &mut SolverArrays, p: &StepParams, body: &BodyField) {
+    // body blend at the end of substep s
+    let bt = |s: usize| body.t0 + (body.t1 - body.t0) * (s as f32 / p.substeps as f32);
     let h = p.dt / p.substeps as f32;
     let sc = p.self_collision && !a.tris.is_empty();
     let every = ((p.substeps as f32 / p.contact_queries.max(1) as f32).ceil() as usize).max(1);
@@ -732,13 +764,13 @@ pub fn run_frame(a: &mut SolverArrays, p: &StepParams, sdf: &SdfGrid) {
     let (n_int, n_even, n_odd) = (a.n_interior, a.n_even, a.n_odd);
     for s in 0..p.substeps {
         let q = sc && s % every == 0;
-        vertex_pass(a, p, sdf, h, s > 0, !q, sc);
+        vertex_pass(a, p, body, bt(s), h, s > 0, !q, sc);
         if q {
             tri_hash(a, cell, r.to_bits());
             contact_query(a, cell, r, p.rest_exclusion);
             bound_pass(a, ratio);
             gather_build(a);
-            vertex_pass(a, p, sdf, h, false, true, sc);
+            vertex_pass(a, p, body, bt(s), h, false, true, sc);
         }
         for it in 0..iters {
             let reverse = (it & 1) == 1;
@@ -753,7 +785,7 @@ pub fn run_frame(a: &mut SolverArrays, p: &StepParams, sdf: &SdfGrid) {
             contact_apply(a);
         }
     }
-    vertex_pass(a, p, sdf, h, true, false, sc);
+    vertex_pass(a, p, body, bt(p.substeps), h, true, false, sc);
 }
 
 /// Surface normals (port of the normal part of `MeshDataJob`): area weighted vertex normals; where the faces of a vertex

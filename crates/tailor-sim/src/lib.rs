@@ -171,6 +171,9 @@ pub struct Simulation {
     pub arr: SolverArrays,
     pub params: SimParams,
     sdf: Arc<SdfGrid>,
+    /// animated body: the field `sdf` blends into `sdf_next` over the next frame, blend `body_t` (start, end)
+    sdf_next: Option<Arc<SdfGrid>>,
+    body_t: (f32, f32),
     pub phase: Phase,
     phase_time: f32,
     since_build: f32,
@@ -264,6 +267,8 @@ impl Simulation {
             arr,
             params,
             sdf,
+            sdf_next: None,
+            body_t: (0.0, 0.0),
             phase: Phase::Zipping,
             phase_time: 0.0,
             since_build: 0.0,
@@ -334,6 +339,14 @@ impl Simulation {
     pub fn sdf(&self) -> &Arc<SdfGrid> {
         &self.sdf
     }
+    /// Animated body for the next frame(s): collide against `a` blended into `b` as the frame goes from blend `t0` to `t1`
+    /// (fractions of the a -> b key interval). `b = None`: static body `a`.
+    pub fn set_body(&mut self, a: Arc<SdfGrid>, b: Option<Arc<SdfGrid>>, t0: f32, t1: f32) {
+        self.sdf = a;
+        self.sdf_next = b;
+        self.body_t = (t0, t1);
+    }
+
     pub fn seam_pairs(&self) -> &[[u32; 2]] {
         &self.arr.seam_idx
     }
@@ -405,7 +418,11 @@ impl Simulation {
             floor_y: prm.floor_y,
             fixed_normals: prm.fixed_normals,
         };
-        solver::run_frame(&mut self.arr, &p, &self.sdf);
+        let body = match &self.sdf_next {
+            Some(b) => solver::BodyField { a: &self.sdf, b, t0: self.body_t.0, t1: self.body_t.1 },
+            None => solver::BodyField::fixed(&self.sdf),
+        };
+        solver::run_frame(&mut self.arr, &p, &body);
         self.refresh_normals();
         self.frame += 1;
         self.last_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -444,7 +461,7 @@ impl Simulation {
         let mut sorted = strain.clone();
         sorted.sort_by(|p, q| p.partial_cmp(q).unwrap());
         let p95 = sorted[((n as f32 * 0.95) as usize).min(n - 1)];
-        let sdf = &self.sdf;
+        let sdf = self.sdf_next.as_ref().unwrap_or(&self.sdf);
         let pen = a.x.par_iter().filter(|&&p| sdf.sample(p) < 0.0).count();
         let speeds: Vec<f32> = a.v.iter().map(|v| v.length()).collect();
         SimStats {

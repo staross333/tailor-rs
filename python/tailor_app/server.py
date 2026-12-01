@@ -732,6 +732,8 @@ class SimWorker(threading.Thread):
         self.running = False
         self.max_fps = 60.0             # simulated frames per second (0 = as fast as possible)
         self.stopping = False
+        self.job = None
+        self.rec = None                 # recording: {"clip", "in_place", "lead", "keys", "k", "sdf", "frames": [bytes]}
 
     # ---- called from the event loop
     def send(self, cmd: dict):
@@ -766,6 +768,7 @@ class SimWorker(threading.Thread):
                                   style=c.get("style", "grid"), layering=c.get("layering", True), figure=c.get("figure"))
                 t0 = time.perf_counter()
                 self.sim, meta = make_simulation(req, c.get("params"))
+                self.job, self.rec = req.job, None
                 self.max_fps = float(c.get("max_fps", 60.0))
                 self.msgs.append({"type": "ready", "particles": self.sim.n_particles, "params": json.loads(self.sim.params_json()),
                                   "setup_ms": (time.perf_counter() - t0) * 1000, "floor_y": meta["floor_y"]})
@@ -788,6 +791,17 @@ class SimWorker(threading.Thread):
                 self.sim.step(int(c.get("n", 1)))
                 self._publish()
                 self._stats()
+            elif cmd == "record":
+                self._rec_start(c["clip"], _flag(c.get("in_place", True)), float(c.get("seconds", self.REC_SECONDS)))
+            elif cmd == "rec_stop":
+                if self.rec is not None and not self.rec["done"]:
+                    self._rec_finish(stopped=True)
+            elif cmd == "rec_frame":
+                r = self.rec
+                if r is not None and r["frames"]:
+                    i = max(0, min(int(c.get("f", 0)), len(r["frames"]) - 1))
+                    self._seq += 1
+                    self.latest = (self._seq, struct.pack("<II", i, self.sim.n_particles) + r["frames"][i])
             elif cmd == "params":
                 p = c.get("params", {})
                 if "max_fps" in p:
@@ -800,10 +814,73 @@ class SimWorker(threading.Thread):
             detail = getattr(e, "detail", None) or str(e)
             self.msgs.append({"type": "error", "message": f"{cmd}: {detail}"})
 
+    # ---- M5: recording the drape over an animation clip
+    LEAD_KEYS = 30          # 1 s blend from the rest pose (the drape) into the first clip frame
+    REC_CELL = 0.015        # body SDF per key (m): coarse is enough to see what moves, and fast
+    REC_SECONDS = 3.0       # default clip length recorded (CPU solver: keep it short)
+
+    def _rec_start(self, clip: str, in_place: bool, seconds: float):
+        mats = get_clip(self.job, clip, in_place)["mats"]
+        fps = get_clip(self.job, clip, in_place)["fps"]
+        n = max(1, min(len(mats), int(round(seconds * fps))))
+        self.running = False
+        self.rec = {"clip": clip, "in_place": in_place, "lead": self.LEAD_KEYS, "keys": self.LEAD_KEYS + n,
+                    "k": 0, "sdf": None, "frames": [], "done": False, "t0": time.perf_counter(),
+                    "fps": get_clip(self.job, clip, in_place)["fps"], "start_phase": self.sim.phase}
+        self.msgs.append({"type": "rec", "state": "start", "clip": clip, "in_place": in_place, "keys": self.rec["keys"],
+                          "lead": self.LEAD_KEYS, "frames": n, "phase": self.sim.phase})
+
+    def _key_pose(self, k: int):
+        ent = get_entry(self.job)
+        r = self.rec
+        mats = get_clip(self.job, r["clip"], r["in_place"])["mats"]
+        if k >= r["lead"]:
+            return ent["body"].pose(mats[k - r["lead"]])
+        t = k / r["lead"]
+        t = t * t * (3 - 2 * t)
+        rest = ent["pkg"]["verts"]
+        return (rest + (ent["body"].pose(mats[0]) - rest) * t).astype(np.float32)
+
+    def _rec_step(self):
+        """One key interval: bake the next body pose, simulate the 2 frames (60 Hz) that blend into it, keep the frame."""
+        r = self.rec
+        t0 = time.perf_counter()
+        body = get_entry(self.job)["body"]
+        if r["sdf"] is None:
+            r["sdf"] = body.bake_sdf(self._key_pose(0), self.REC_CELL, 0.05)
+        nxt = body.bake_sdf(self._key_pose(r["k"] + 1), self.REC_CELL, 0.05)
+        bake_ms = (time.perf_counter() - t0) * 1000
+        sub = max(1, round(60 / r["fps"]))
+        for i in range(sub):
+            self.sim.set_body(r["sdf"], nxt, i / sub, (i + 1) / sub)
+            self.sim.step(1)
+        r["sdf"] = nxt
+        r["k"] += 1                                  # key reached = clip frame k - lead once past the lead-in
+        if r["k"] >= r["lead"]:
+            r["frames"].append(self.sim.frame_bytes())
+        self._publish()
+        msg = {"type": "rec", "state": "progress", "key": r["k"], "keys": r["keys"],
+               "clip_frame": r["k"] - r["lead"], "bake_ms": bake_ms, "ms": (time.perf_counter() - t0) * 1000}
+        if r["k"] % 30 == 0:
+            msg["stats"] = self.sim.stats()
+        self.msgs.append(msg)
+        if r["k"] >= r["keys"] - 1:
+            self._rec_finish(stopped=False)
+
+    def _rec_finish(self, stopped: bool):
+        r = self.rec
+        r["done"] = True
+        # back to the rest-pose body (the rest SDF of the session) for live simulation
+        self.sim.set_body(get_entry(self.job)["sdf8"])
+        self.msgs.append({"type": "rec", "state": "stopped" if stopped else "done", "frames": len(r["frames"]),
+                          "seconds": time.perf_counter() - r["t0"]})
+        self._stats()
+
     def run(self):
         next_pub = next_stats = 0.0
         while not self.stopping:
-            active = self.sim is not None and self.running
+            recording = self.sim is not None and self.rec is not None and not self.rec["done"]
+            active = self.sim is not None and (self.running or recording)
             try:
                 c = self.cmds.get(timeout=0 if active else 0.1)
             except self._queue.Empty:
@@ -816,6 +893,13 @@ class SimWorker(threading.Thread):
                     c = self.cmds.get_nowait()
                 except self._queue.Empty:
                     c = None
+            if self.sim is not None and self.rec is not None and not self.rec["done"]:
+                try:
+                    self._rec_step()
+                except Exception as e:
+                    self.rec["done"] = True
+                    self.msgs.append({"type": "error", "message": f"record: {e}"})
+                continue
             if self.sim is None or not self.running:
                 continue
             t0 = time.perf_counter()

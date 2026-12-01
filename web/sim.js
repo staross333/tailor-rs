@@ -20,10 +20,39 @@ function send(o) { if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(o
 function setInfo(t) { $('sim-info').textContent = t; }
 
 function buttons() {
-  $('sim-start').disabled = !S.view || !S.request() || (S.running && S.ready);
-  $('sim-pause').disabled = !S.running;
-  $('sim-reset').disabled = !S.ready;
+  $('sim-start').disabled = !S.view || !S.request() || (S.running && S.ready) || R.active;
+  $('sim-pause').disabled = !S.running || R.active;
+  $('sim-reset').disabled = !S.ready || R.active;
+  $('rec-start').disabled = !S.ready || R.active || !$('clip').value;
+  $('rec-stop').disabled = !R.active;
 }
+
+// ---------- M5: cloth recording over a clip ----------
+const R = { active: false, clip: '', inPlace: false, frames: 0, done: false };
+
+function onRec(m) {
+  if (m.state === 'start') {
+    Object.assign(R, { active: true, clip: m.clip, inPlace: m.in_place, frames: 0, done: false });
+    $('rec-info').textContent = `recording ${m.clip}: ${m.lead} lead-in keys + ${m.frames} frames` +
+      (m.phase !== 'live' ? ` (warning: drape phase is "${m.phase}", not live yet)` : '');
+  } else if (m.state === 'progress') {
+    const pct = (100 * m.key / m.keys).toFixed(0);
+    $('rec-info').textContent = `recording ${R.clip}: key ${m.key}/${m.keys} (${pct}%) · ${m.ms.toFixed(0)} ms/key ` +
+      `(body SDF ${m.bake_ms.toFixed(0)} ms)` + (m.clip_frame < 0 ? ' · lead-in' : ` · clip frame ${m.clip_frame}`);
+    if (m.clip_frame >= 0) document.dispatchEvent(new CustomEvent('tailor:showframe', { detail: { f: m.clip_frame } }));
+  } else {
+    Object.assign(R, { active: false, done: m.frames > 0, frames: m.frames });
+    $('rec-info').textContent = `${m.state === 'done' ? 'recorded' : 'stopped'}: ${R.clip}${R.inPlace ? ' (in place)' : ''}, ` +
+      `${m.frames} frames in ${m.seconds.toFixed(0)} s. Play / scrub in the Animation section above.`;
+  }
+  buttons();
+}
+
+// app.js shows clip frame f of the body: show the recorded cloth of that frame
+document.addEventListener('tailor:animframe', (e) => {
+  const d = e.detail;
+  if (R.done && !R.active && d.clip === R.clip && d.inPlace === R.inPlace && d.f < R.frames) send({ cmd: 'rec_frame', f: d.f });
+});
 
 function livePrefs() {
   return {
@@ -78,6 +107,8 @@ function onMessage(ev) {
     buttons();
   } else if (m.type === 'params') {
     syncSliders(m.params);
+  } else if (m.type === 'rec') {
+    onRec(m);
   } else if (m.type === 'error') {
     setInfo('error: ' + m.message);
     S.running = false;
@@ -143,6 +174,12 @@ export const Sim = {
     $('sim-auto').onchange = () => { send({ cmd: 'params', params: { substeps: $('sim-auto').checked ? 0 : +$('sim-sub').value } }); };
     $('sim-self').onchange = () => send({ cmd: 'params', params: { self_collision: $('sim-self').checked } });
     $('sim-strain').onchange = () => { S.strainOn = $('sim-strain').checked; if (!S.strainOn) S.view.setStrain(null); };
+    $('rec-start').onclick = () => {
+      send({ cmd: 'pause' }); S.running = false;
+      send({ cmd: 'record', clip: $('clip').value, in_place: $('inplace').checked, seconds: +$('rec-sec').value });
+    };
+    $('rec-stop').onclick = () => send({ cmd: 'rec_stop' });
+    $('clip').addEventListener('change', buttons);
     buttons();
     checkUnity();
   },

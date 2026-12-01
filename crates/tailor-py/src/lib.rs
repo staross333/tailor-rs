@@ -766,6 +766,13 @@ impl PySimulation {
         self.sim.reset();
     }
 
+    /// Animated body: collide against `a` blended into `b` while the next frame advances the blend from `t0` to `t1`.
+    /// `b = None`: static body `a`.
+    #[pyo3(signature = (a, b=None, t0=0.0, t1=0.0))]
+    fn set_body(&mut self, a: PyRef<'_, PySdfGrid>, b: Option<PyRef<'_, PySdfGrid>>, t0: f32, t1: f32) {
+        self.sim.set_body(a.inner.clone(), b.map(|g| g.inner.clone()), t0, t1);
+    }
+
     /// (N,3) float32 particle positions (all garments concatenated, same order as the `GarmentSet`).
     fn positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
         to_array2(py, self.sim.positions())

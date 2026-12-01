@@ -244,8 +244,23 @@ function showFrame(f) {
   $('frame').value = f;
   $('framelbl').textContent = `${f} / ${A.meta.frames - 1}`;
   A.fpsCount++;
+  document.dispatchEvent(new CustomEvent('tailor:animframe', { detail: { clip: A.clip, inPlace: A.inPlace, f } }));
   return true;
 }
+
+// the recorder (sim.js) moves the body to the clip frame it is simulating
+document.addEventListener('tailor:showframe', (e) => {
+  const f = e.detail.f;
+  if (!A.meta || f >= A.meta.frames) return;
+  A.playing = false; $('play').textContent = 'Play';
+  A.frame = f;
+  if (A.frames[f]) {
+    const fr = A.frames[f], n = S.vcount * 3, g = S.bodyMesh.geometry;
+    g.attributes.position.array.set(fr.subarray(0, n)); g.attributes.position.needsUpdate = true;
+    g.attributes.normal.array.set(fr.subarray(n, 2 * n)); g.attributes.normal.needsUpdate = true;
+    $('frame').value = f; $('framelbl').textContent = `${f} / ${A.meta.frames - 1}`;
+  }
+});
 
 function updateAnimInfo() {
   if (!A.meta) return;
