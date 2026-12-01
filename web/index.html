@@ -200,6 +200,11 @@
       display only, the cloth was simulated in place)</label></div>
     <div class="row"><label><input type="checkbox" id="rt-wcol"> colour by sim weight (blue = skinned, red = simulated)</label></div>
     <div class="row">
+      <select id="rt-clip" style="flex:1;width:auto;min-width:0"><option value="">(rest pose)</option></select>
+      <label style="flex:0 0 auto"><input type="checkbox" id="rt-inplace"> in place</label>
+      <button id="rt-rec" disabled title="record the cloth over this clip (same as the Animate tab)">● Record</button>
+    </div>
+    <div class="row">
       <button id="rt-play" disabled>Play</button>
       <input type="range" id="rt-frame" min="0" max="0" step="1" value="0" style="flex:1" disabled>
       <span id="rt-framelbl" class="mono">-</span>

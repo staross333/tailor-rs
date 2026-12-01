@@ -239,13 +239,18 @@ function restoreRest() {
   g.attributes.normal.array.set(S.restNrm); g.attributes.normal.needsUpdate = true;
 }
 
-function showFrame(f) {
+function bodyFrame(f) {
   const fr = A.frames[f];
-  if (!fr || !S.bodyMesh) return false;
-  const n = S.vcount * 3;
-  const g = S.bodyMesh.geometry;
+  if (!fr || !S.bodyMesh) return;
+  const n = S.vcount * 3, g = S.bodyMesh.geometry;
   g.attributes.position.array.set(fr.subarray(0, n)); g.attributes.position.needsUpdate = true;
   g.attributes.normal.array.set(fr.subarray(n, 2 * n)); g.attributes.normal.needsUpdate = true;
+}
+
+// Playback of a recording: asks for the recorded cloth of frame f (sim.js); the body is posed when that cloth frame
+// arrives (GarmentView.setPositions), so body and cloth always show the same frame (no lag of the round trip).
+function showFrame(f) {
+  if (!A.frames[f] || !S.bodyMesh) return false;
   $('frame').value = f;
   $('framelbl').textContent = `${f} / ${Math.max(0, playable() - 1)}`;
   A.fpsCount++;
@@ -697,6 +702,7 @@ function showGarmentMesh(m) {
 const GarmentView = {
   has() { return !!garmentMesh; },
   setPositions(arr, recFrame = -1) {
+    if (recFrame >= 0 && playable()) bodyFrame(recFrame);   // recorded frame: the body of that same frame
     if (!garmentMesh || arr.length !== garmentMesh.geometry.attributes.position.array.length) return;
     const geo = garmentMesh.geometry, pa = geo.attributes.position;
     pa.array.set(arr);

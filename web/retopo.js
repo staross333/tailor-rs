@@ -293,7 +293,16 @@ async function applyRoot(d) {
 let lastAnim = null;
 
 // playback = the Animate tab's (body + recorded cloth); mirrored here
+function syncClip() {
+  const src = $('clip'), dst = $('rt-clip');
+  if (dst.options.length !== src.options.length) dst.innerHTML = src.innerHTML;
+  if (document.activeElement !== dst && dst.value !== src.value) dst.value = src.value;
+  $('rt-inplace').checked = $('inplace').checked;
+  $('rt-rec').disabled = $('rec-start').disabled;
+}
+
 function syncPlay() {
+  syncClip();
   $('rt-play').disabled = $('play').disabled;
   $('rt-play').textContent = $('play').textContent;
   $('rt-frame').disabled = $('frame').disabled;
@@ -392,6 +401,9 @@ export const Retopo = {
     // the cloth view got positions (live sim / recording / arranged start): pose the game mesh with them
     document.addEventListener('tailor:clothpos', (e) => {
       R.recFrame = e.detail.recFrame ?? -1;
+      // root motion moves with the frame actually shown (the body is posed from the same message)
+      const rec = R.ctx.recording();
+      if (R.recFrame >= 0 && rec) { lastAnim = { clip: rec.clip, inPlace: rec.inPlace, f: R.recFrame }; applyRoot(lastAnim); }
       if (R.group && R.group.visible) poseSoon(e.detail.pos, R.recFrame);
     });
     $('rt-skin').onclick = requestSkin;
@@ -404,8 +416,14 @@ export const Retopo = {
     $('rt-motion').onchange = repose;
     $('rt-wcol').onchange = recolor;
     $('rt-play').onclick = () => { $('play').click(); syncPlay(); };
+    // clip / in place / record: the Animate tab's controls (one playback state)
+    $('rt-clip').onmousedown = syncClip;
+    $('rt-clip').onchange = () => { $('clip').value = $('rt-clip').value; $('clip').dispatchEvent(new Event('change')); syncPlay(); };
+    $('rt-inplace').onchange = () => { $('inplace').checked = $('rt-inplace').checked; $('inplace').dispatchEvent(new Event('change')); syncPlay(); };
+    $('rt-rec').onclick = () => { $('rec-start').click(); syncPlay(); };
+    setInterval(() => { if (R.active) syncPlay(); }, 500);   // play / record buttons follow the Animate tab's state
     $('rt-frame').oninput = () => { $('frame').value = $('rt-frame').value; $('frame').dispatchEvent(new Event('input')); syncPlay(); };
-    document.addEventListener('tailor:animframe', (e) => { syncPlay(); lastAnim = e.detail; applyRoot(lastAnim); });
+    document.addEventListener('tailor:animframe', syncPlay);
     $('rt-root').onchange = () => applyRoot(lastAnim);
     document.addEventListener('tailor:recorded', () => {
       // a new recording / reset: the skin measured the old one
