@@ -1,0 +1,155 @@
+// Simulation section of the Tailor tab (M4): Simulate / Pause / Reset, live parameters, strain colours, M4 checks.
+// The solver runs in a background thread of the server (CPU XPBD, Rust); /ws/sim streams positions + per-vertex strain.
+const $ = (id) => document.getElementById(id);
+
+const S = {
+  view: null, request: null, ws: null, ready: false, running: false, wantStart: false,
+  lastFrame: 0, stats: null, strainOn: false, strain: null, recvT0: 0, recvN: 0, fps: 0, auto: true,
+};
+
+function chk(id, state, text) {
+  const e = $('chk-' + id);
+  if (!e) return;
+  e.className = 'chk ' + (state === true ? 'ok' : state === false ? 'bad' : '');
+  e.querySelector('.ico').textContent = state === true ? '✓' : state === false ? '✗' : '?';
+  if (text) e.querySelector('.txt').textContent = text;
+}
+
+function send(o) { if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(o)); }
+
+function setInfo(t) { $('sim-info').textContent = t; }
+
+function buttons() {
+  $('sim-start').disabled = !S.view || !S.request() || (S.running && S.ready);
+  $('sim-pause').disabled = !S.running;
+  $('sim-reset').disabled = !S.ready;
+}
+
+function livePrefs() {
+  return {
+    bend_scale: +$('sim-bend').value, friction_scale: +$('sim-fric').value, gravity_scale: +$('sim-grav').value,
+    slow_motion: +$('sim-slow').value, self_collision: $('sim-self').checked,
+    substeps: $('sim-auto').checked ? 0 : +$('sim-sub').value,
+  };
+}
+
+function open(start) {
+  const req = S.request();
+  if (!req) { setInfo('build the garments first (load a body)'); return; }
+  S.wantStart = start;
+  const go = () => {
+    S.ready = false;
+    setInfo('building the simulation...');
+    send({ cmd: 'init', job: req.job, garments: req.garments, spacing: req.spacing, style: req.style, layering: req.layering,
+      figure: req.figure, params: livePrefs(), start });
+  };
+  if (S.ws && S.ws.readyState <= 1) { if (S.ws.readyState === 1) go(); else S.ws.addEventListener('open', go, { once: true }); return; }
+  const ws = new WebSocket(`ws://${location.host}/ws/sim`);
+  ws.binaryType = 'arraybuffer';
+  S.ws = ws;
+  ws.onopen = go;
+  ws.onclose = () => { if (S.ws === ws) { S.ws = null; S.ready = false; S.running = false; setInfo('disconnected'); buttons(); } };
+  ws.onmessage = onMessage;
+}
+
+function onMessage(ev) {
+  if (typeof ev.data !== 'string') {
+    const dv = new DataView(ev.data);
+    const frame = dv.getUint32(0, true), n = dv.getUint32(4, true);
+    const pos = new Float32Array(ev.data, 8, n * 3);
+    S.lastFrame = frame;
+    S.view.setPositions(pos);
+    if (S.strainOn) S.view.setStrain(new Float32Array(ev.data, 8 + n * 12, n));
+    S.recvN++;
+    const now = performance.now();
+    if (now - S.recvT0 > 1000) { S.fps = S.recvN / ((now - S.recvT0) / 1000); S.recvN = 0; S.recvT0 = now; showStats(); }
+    return;
+  }
+  const m = JSON.parse(ev.data);
+  if (m.type === 'ready') {
+    S.ready = true;
+    S.running = S.wantStart;
+    syncSliders(m.params);
+    buttons();
+  } else if (m.type === 'stats') {
+    S.stats = m;
+    S.running = m.running;
+    showStats();
+    buttons();
+  } else if (m.type === 'params') {
+    syncSliders(m.params);
+  } else if (m.type === 'error') {
+    setInfo('error: ' + m.message);
+    S.running = false;
+    buttons();
+  }
+}
+
+function syncSliders(p) {
+  // only the substep slider follows the server (automatic substeps depend on the mesh spacing)
+  if ($('sim-auto').checked && S.stats) return;
+  if (p && p.substeps > 0) { $('sim-sub').value = p.substeps; $('sim-subval').textContent = p.substeps; }
+}
+
+function showStats() {
+  const s = S.stats;
+  if (!s) return;
+  if ($('sim-auto').checked) { $('sim-sub').value = s.substeps; $('sim-subval').textContent = s.substeps + ' (auto)'; }
+  const ms = s.ms_avg;
+  setInfo(`frame ${s.frame} · ${s.phase}${S.running ? '' : ' (paused)'} · ${s.ms_frame.toFixed(1)} ms/frame (avg ${ms.toFixed(1)}) · ` +
+    `${s.particles.toLocaleString()} particles · streamed ${S.fps.toFixed(0)} fps`);
+  $('sim-stats').textContent = `strain avg ${(s.avg_strain * 100).toFixed(2)}% · p95 ${(s.p95_strain * 100).toFixed(1)}% · max ${(s.max_strain * 100).toFixed(0)}% · ` +
+    `seam gap ${s.max_seam_gap_cm.toFixed(2)} cm · penetration ${s.penetration} (${(s.penetration_frac * 100).toFixed(2)}%) · ` +
+    `speed max ${s.speed_max.toFixed(2)} m/s (${s.fast} > 1 m/s) · contacts ${s.contacts}`;
+  const settled = s.frame >= 300;
+  const pre = settled ? '' : ` (after 300 frames; now ${s.frame})`;
+  chk('m4strain', settled ? s.avg_strain < 0.04 : null, `drape avg strain ${(s.avg_strain * 100).toFixed(2)}% (< 4%; Unity 2-3%), p95 ${(s.p95_strain * 100).toFixed(1)}%${pre}`);
+  chk('m4gap', settled ? s.max_seam_gap_cm < 0.5 : null, `max seam gap ${s.max_seam_gap_cm.toFixed(2)} cm (< 0.5)${pre}`);
+  chk('m4pen', settled ? s.penetration_frac < 0.005 : null, `body penetration ${s.penetration} particles = ${(s.penetration_frac * 100).toFixed(2)}% (< 0.5%)${pre}`);
+  chk('m4time', s.frame > 5 ? s.ms_avg < 100 : null, `${s.ms_avg.toFixed(1)} ms/frame average at ${s.particles.toLocaleString()} particles, ${s.substeps} substeps (Unity CPU 33 ms at 11.4k)`);
+}
+
+function stop() {
+  if (S.ws) { S.ws.onclose = null; S.ws.close(); S.ws = null; }
+  S.ready = S.running = false;
+}
+
+async function checkUnity() {
+  try {
+    const c = await (await fetch('/api/m4check')).json();
+    if (!c.found) { chk('m4unity', null, 'Unity trajectory match: run `cargo test --release -p tailor-sim` to produce the numbers'); return; }
+    const f = (k) => c.frames.find((x) => x.frame === k);
+    const a = f(1), b = f(10);
+    chk('m4unity', a.max_dev < 5e-4 && b.max_dev < 1e-3,
+      `Unity trajectory (${c.particles.toLocaleString()} particles, last cargo test): frame 1 max ${a.max_dev.toExponential(1)} m (mean ${a.mean_dev.toExponential(1)}), ` +
+      `frame 10 max ${b.max_dev.toExponential(1)} m (mean ${b.mean_dev.toExponential(1)}) = float noise floor`);
+  } catch (e) { chk('m4unity', false, 'Unity trajectory check failed: ' + e); }
+}
+
+export const Sim = {
+  init({ view, request }) {
+    S.view = view; S.request = request;
+    $('sim-start').onclick = () => { if (S.ready && !S.running) { send({ cmd: 'start' }); S.running = true; buttons(); } else open(true); };
+    $('sim-pause').onclick = () => { send({ cmd: 'pause' }); S.running = false; buttons(); };
+    $('sim-reset').onclick = () => { send({ cmd: 'reset' }); S.running = false; buttons(); };
+    const bind = (id, fmt, key) => {
+      $(id).oninput = () => { $(id + 'val').textContent = fmt(+$(id).value); send({ cmd: 'params', params: { [key]: +$(id).value } }); };
+    };
+    bind('sim-bend', (v) => v.toFixed(2) + 'x', 'bend_scale');
+    bind('sim-fric', (v) => v.toFixed(2) + 'x', 'friction_scale');
+    bind('sim-grav', (v) => v.toFixed(2) + 'x', 'gravity_scale');
+    bind('sim-slow', (v) => v.toFixed(1) + 'x', 'slow_motion');
+    $('sim-sub').oninput = () => { $('sim-auto').checked = false; $('sim-subval').textContent = $('sim-sub').value; send({ cmd: 'params', params: { substeps: +$('sim-sub').value } }); };
+    $('sim-auto').onchange = () => { send({ cmd: 'params', params: { substeps: $('sim-auto').checked ? 0 : +$('sim-sub').value } }); };
+    $('sim-self').onchange = () => send({ cmd: 'params', params: { self_collision: $('sim-self').checked } });
+    $('sim-strain').onchange = () => { S.strainOn = $('sim-strain').checked; if (!S.strainOn) S.view.setStrain(null); };
+    buttons();
+    checkUnity();
+  },
+  /** A new mesh was built (garments / spacing changed): restart the simulation on it, or stop when there is none. */
+  onMesh(m) {
+    if (!m) { stop(); buttons(); return; }
+    if (S.ws && S.ws.readyState <= 1) open(S.running || S.wantStart && !S.ready);
+    else buttons();
+  },
+};

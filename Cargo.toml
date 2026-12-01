@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/tailor-geom", "crates/tailor-body", "crates/tailor-pattern", "crates/tailor-garment", "crates/tailor-sim", "crates/tailor-py"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

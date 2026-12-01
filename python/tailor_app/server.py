@@ -1,0 +1,885 @@
+"""FastAPI server: static web UI + body / animation / measurement / SDF API.
+
+Routes
+    GET /api/info                                   versions + jobs
+    GET /api/body/{job}                             rest body (binary, see below)
+    GET /api/parts/{job}                            body part per vertex (binary)
+    GET /api/clips                                  BVH clips of somax-char
+    GET /api/anim/{job}/{clip}/meta?in_place=0|1    frame count, fps, per-frame LBS time
+    GET /api/anim/{job}/{clip}/{frame}?in_place=    posed positions + normals (Rust LBS), binary
+    GET /api/measure/{job}?clip=&frame=&in_place=   girths / levels / lengths / landmark points / loops (JSON)
+    GET /api/sdf/{job}?y=&clip=&frame=&in_place=&cell=  horizontal SDF slice (binary), baked on demand + cached
+    GET /api/m1check/{job}                          the numeric M1 checks (JSON)
+    GET /api/presets                                garment presets (id, label, slot, body filter)
+    GET /api/schema/{preset}                        parameter schema (name, label, min, max, step, default, unit)
+    POST /api/pattern                               {preset, params?, job?, fit?, tight?, frame?} -> outline + validation
+    GET /api/m2check?job=                           per preset: valid, seam mismatch, fixture deviation, fit for the job
+    POST /api/garments                              {job, garments:[{preset, params?, fit?}], spacing, style, layering?, figure?}
+                                                    -> meshed + arranged garments (binary, see `garments`)
+    GET /api/m3check?job=                           M3 numbers: counts vs the Unity fixtures, mesh quality, arranged shirt + skirt
+    WS  /ws/wave                                    M0 stream test
+
+Binary body layout (all little-endian), GET /api/body/{job_id}:
+    uint32  header_len
+    bytes   header_len bytes of UTF-8 JSON  {"vcount": V, "tcount": T}
+    float32 positions[V*3]
+    float32 normals[V*3]
+    uint32  indices[T*3]
+(No padding; the JS side copies the slices, so alignment is irrelevant.)
+
+GET /api/anim/...: float32 positions[V*3] then float32 normals[V*3] (no header); X-Lbs-Ms response header.
+GET /api/parts/..: uint32 header_len, JSON {"vcount","names","counts"}, uint8 part[V].
+GET /api/sdf/..:   uint32 header_len, JSON {"nx","ny","nz","origin":[x,y,z],"cell","y","bake_ms","cached","vmin",
+                   "vmax"}, float32 slice[nx*nz] with index ix*nz + iz (x = origin.x + ix*cell, z = origin.z + iz*cell).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import struct
+import threading
+import time
+from collections import OrderedDict
+
+from typing import Optional
+
+import numpy as np
+from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+import tailor_rs
+
+from . import soma_io
+
+WEB_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "web"))
+
+app = FastAPI(title="tailor-rs")
+
+# ------------------------------------------------------------------------------------------------ caches
+_lock = threading.RLock()
+_entries: dict[str, dict] = {}          # job -> {"pkg": dict, "body": tailor_rs.Body}
+_clips: dict[tuple, dict] = {}          # (job, clip, in_place) -> {"mats", "fps", "lbs_ms", "normals_ms", "load_ms"}
+_sdfs: OrderedDict[tuple, object] = OrderedDict()  # LRU of baked grids
+_SDF_CACHE_MAX = 8
+_sdf_lock = threading.Lock()            # one bake at a time (each bake already uses all cores)
+
+
+def get_entry(job: str) -> dict:
+    with _lock:
+        ent = _entries.get(job)
+        if ent is None:
+            try:
+                pkg = soma_io.load_package(job)
+            except (FileNotFoundError, ValueError, KeyError) as e:
+                raise HTTPException(404, f"job {job}: {e}")
+            ent = _entries[job] = {"pkg": pkg, "body": soma_io.make_body(pkg)}
+        return ent
+
+
+def get_clip(job: str, clip: str, in_place: bool) -> dict:
+    key = (job, clip, bool(in_place))
+    with _lock:
+        c = _clips.get(key)
+        if c is None:
+            ent = get_entry(job)
+            t0 = time.perf_counter()
+            try:
+                mats, fps = soma_io.load_clip(job, clip, in_place, pkg=ent["pkg"])
+            except ValueError as e:
+                raise HTTPException(404, str(e))
+            load_ms = (time.perf_counter() - t0) * 1000
+            body = ent["body"]
+            n = min(len(mats), 30)
+            body.pose(mats[0])  # warm up the thread pool
+            t0 = time.perf_counter()
+            for f in range(n):
+                pos = body.pose(mats[f])
+            lbs_ms = (time.perf_counter() - t0) * 1000 / n
+            t0 = time.perf_counter()
+            for f in range(n):
+                body.normals(pos)
+            nrm_ms = (time.perf_counter() - t0) * 1000 / n
+            c = _clips[key] = {"mats": mats, "fps": fps, "lbs_ms": lbs_ms, "normals_ms": nrm_ms, "load_ms": load_ms}
+        return c
+
+
+def get_pose(job: str, clip: str, frame: int, in_place: bool):
+    """(posed positions (V,3) f32, skinning matrices (J,4,4) or None for the rest pose, frame used)."""
+    ent = get_entry(job)
+    if not clip:
+        return ent["pkg"]["verts"], None
+    mats = get_clip(job, clip, in_place)["mats"]
+    if not 0 <= frame < len(mats):
+        raise HTTPException(404, f"frame {frame} out of range 0..{len(mats) - 1}")
+    return ent["body"].pose(mats[frame]), mats[frame]
+
+
+def get_sdf(job: str, clip: str, frame: int, in_place: bool, cell: float):
+    """(SdfGrid, cached) for a pose; LRU-cached per (job, clip, frame, in_place, cell)."""
+    key = (job, clip, frame if clip else 0, bool(in_place) if clip else False, round(cell, 4))
+    with _sdf_lock:
+        g = _sdfs.get(key)
+        if g is not None:
+            _sdfs.move_to_end(key)
+            return g, True
+        pos, _ = get_pose(job, clip, frame, in_place)
+        g = get_entry(job)["body"].bake_sdf(pos, cell, 0.05)
+        _sdfs[key] = g
+        while len(_sdfs) > _SDF_CACHE_MAX:
+            _sdfs.popitem(last=False)
+        return g, False
+
+
+def _flag(v) -> bool:
+    return str(v).lower() in ("1", "true", "yes", "on")
+
+
+# ------------------------------------------------------------------------------------------------ M0 routes
+@app.get("/api/info")
+def info():
+    return {
+        "tailor_rs": tailor_rs.version(),
+        "python": platform.python_version(),
+        "jobs": soma_io.list_jobs(),
+    }
+
+
+@app.get("/api/body/{job_id}")
+def body(job_id: str, lod: str = "mid"):
+    if lod not in ("mid", "low", "xlo"):
+        raise HTTPException(400, "bad lod")
+    try:
+        b = soma_io.load_body(job_id, lod)
+    except (FileNotFoundError, ValueError, KeyError) as e:
+        raise HTTPException(404, str(e))
+    v, n, t = b["verts"], b["normals"], b["tris"]
+    header = json.dumps({"vcount": int(v.shape[0]), "tcount": int(t.shape[0])}).encode("utf-8")
+    payload = b"".join([
+        struct.pack("<I", len(header)),
+        header,
+        np.ascontiguousarray(v, dtype="<f4").tobytes(),
+        np.ascontiguousarray(n, dtype="<f4").tobytes(),
+        np.ascontiguousarray(t, dtype="<u4").tobytes(),
+    ])
+    return Response(payload, media_type="application/octet-stream")
+
+
+@app.websocket("/ws/wave")
+async def ws_wave(ws: WebSocket):
+    await ws.accept()
+    cloth = tailor_rs.WaveCloth(0.8, 0.8, 40, 40)
+    await ws.send_text(json.dumps({
+        "vertex_count": cloth.vertex_count,
+        "indices": cloth.indices().tolist(),
+    }))
+    t0 = time.perf_counter()
+    period = 1.0 / 30.0
+    try:
+        while True:
+            t = time.perf_counter() - t0
+            pos = cloth.step(t)
+            await ws.send_bytes(np.ascontiguousarray(pos, dtype="<f4").tobytes())
+            await asyncio.sleep(max(0.0, period - ((time.perf_counter() - t0) - t)))
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+
+
+# ------------------------------------------------------------------------------------------------ M1 routes
+@app.get("/api/parts/{job}")
+def parts(job: str):
+    ent = get_entry(job)
+    p = ent["body"].parts()
+    names = ent["body"].part_names()
+    counts = np.bincount(p, minlength=len(names)).tolist()
+    header = json.dumps({"vcount": int(len(p)), "names": names, "counts": counts}).encode("utf-8")
+    return Response(struct.pack("<I", len(header)) + header + np.ascontiguousarray(p, dtype=np.uint8).tobytes(),
+                    media_type="application/octet-stream")
+
+
+@app.get("/api/clips")
+def clips():
+    return {"clips": soma_io.list_clips()}
+
+
+@app.get("/api/anim/{job}/{clip}/meta")
+def anim_meta(job: str, clip: str, in_place: str = "0"):
+    c = get_clip(job, clip, _flag(in_place))
+    return {
+        "job": job,
+        "clip": clip,
+        "in_place": _flag(in_place),
+        "frames": int(len(c["mats"])),
+        "fps": c["fps"],
+        "vcount": get_entry(job)["body"].vertex_count,
+        "lbs_ms": c["lbs_ms"],
+        "normals_ms": c["normals_ms"],
+        "load_ms": c["load_ms"],
+    }
+
+
+@app.get("/api/anim/{job}/{clip}/{frame}")
+def anim_frame(job: str, clip: str, frame: int, in_place: str = "0"):
+    ent = get_entry(job)
+    mats = get_clip(job, clip, _flag(in_place))["mats"]
+    if not 0 <= frame < len(mats):
+        raise HTTPException(404, f"frame {frame} out of range 0..{len(mats) - 1}")
+    body = ent["body"]
+    t0 = time.perf_counter()
+    pos = body.pose(mats[frame])
+    nrm = body.normals(pos)
+    ms = (time.perf_counter() - t0) * 1000
+    payload = np.ascontiguousarray(pos, dtype="<f4").tobytes() + np.ascontiguousarray(nrm, dtype="<f4").tobytes()
+    return Response(payload, media_type="application/octet-stream", headers={"X-Lbs-Ms": f"{ms:.3f}"})
+
+
+@app.get("/api/measure/{job}")
+def measure(job: str, clip: str = "", frame: int = 0, in_place: str = "0"):
+    ent = get_entry(job)
+    pos, mats = get_pose(job, clip, frame, _flag(in_place))
+    t0 = time.perf_counter()
+    try:
+        m = ent["body"].measure(pos, mats)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    m["ms"] = (time.perf_counter() - t0) * 1000
+    m["clip"], m["frame"] = clip, frame
+    return m
+
+
+@app.get("/api/sdf/{job}")
+def sdf_slice(job: str, y: float = 1.0, clip: str = "", frame: int = 0, in_place: str = "0", cell: float = 0.01):
+    if not 0.004 <= cell <= 0.05:
+        raise HTTPException(400, "cell must be in 0.004..0.05")
+    g, cached = get_sdf(job, clip, frame, _flag(in_place), cell)
+    s = np.ascontiguousarray(g.slice_y(y), dtype="<f4")  # (nx, nz)
+    nx, ny, nz = g.dims
+    o = g.origin
+    header = json.dumps({
+        "nx": nx, "ny": ny, "nz": nz, "origin": [o[0], o[1], o[2]], "cell": g.cell, "y": y,
+        "bake_ms": g.bake_ms, "cached": cached, "vmin": float(s.min()), "vmax": float(s.max()),
+    }).encode("utf-8")
+    return Response(struct.pack("<I", len(header)) + header + s.tobytes(), media_type="application/octet-stream")
+
+
+# ---- numeric M1 checks
+def _numpy_lbs(rest: np.ndarray, W: np.ndarray, mats: np.ndarray, top8: bool) -> np.ndarray:
+    """Reference LBS in float64. top8: the same sparse weights as Rust (8 largest, renormalised)."""
+    p = np.concatenate([rest.astype(np.float64), np.ones((len(rest), 1))], 1)
+    M = mats.astype(np.float64)
+    if top8:
+        idx = np.argsort(-W, axis=1, kind="stable")[:, :8]
+        w = np.take_along_axis(W, idx, 1).astype(np.float64)
+        w /= w.sum(1, keepdims=True)
+        t = np.einsum("vkij,vj->vki", M[idx], p)[..., :3]
+        return np.einsum("vk,vki->vi", w, t)
+    t = np.einsum("jik,vk->vji", M, p)[..., :3]
+    return np.einsum("vj,vji->vi", W.astype(np.float64), t)
+
+
+@app.get("/api/m1check/{job}")
+def m1check(job: str):
+    ent = get_entry(job)
+    pkg, body = ent["pkg"], ent["body"]
+    rest, W, bw = pkg["verts"], pkg["weights"], pkg["bind_world"]
+    J = len(pkg["joint_names"])
+    out: dict = {"job": job, "vcount": int(len(rest)), "joints": J}
+
+    # 1. rest pose: identity skinning matrices, and bind @ inv(bind)
+    ident = np.tile(np.eye(4, dtype=np.float32), (J, 1, 1))
+    err_id = float(np.abs(body.pose(ident) - rest).max())
+    S = (bw.astype(np.float64) @ np.linalg.inv(bw.astype(np.float64))).astype(np.float32)
+    err_bind = float(np.abs(body.pose(S) - rest).max())
+    out["lbs_rest_err"] = max(err_id, err_bind)
+    out["lbs_rest_ok"] = out["lbs_rest_err"] < 1e-4
+
+    # 2. numpy reference on one walk frame
+    clips_avail = soma_io.list_clips()
+    clip = "walk" if "walk" in clips_avail else (clips_avail[0] if clips_avail else "")
+    if clip:
+        c = get_clip(job, clip, True)
+        mats = c["mats"]
+        f = len(mats) // 2
+        pos = body.pose(mats[f])
+        ref8 = _numpy_lbs(rest, W, mats[f], True)
+        out["lbs_ref_clip"], out["lbs_ref_frame"], out["frames"], out["fps"] = clip, f, int(len(mats)), c["fps"]
+        out["lbs_ref_err"] = float(np.abs(pos - ref8).max())
+        out["lbs_ref_ok"] = out["lbs_ref_err"] < 1e-4
+        # informational: what the top-8 truncation costs against the dense weights
+        out["lbs_dense_err"] = float(np.abs(pos - _numpy_lbs(rest, W, mats[f], False)).max())
+        out["lbs_ms"], out["normals_ms"] = c["lbs_ms"], c["normals_ms"]
+    else:
+        out["lbs_ref_ok"] = None
+
+    # 3. body parts
+    p = body.parts()
+    names = body.part_names()
+    counts = np.bincount(p, minlength=len(names))
+    out["parts"] = {n: int(k) for n, k in zip(names, counts)}
+    out["parts_ok"] = bool(len(p) == len(rest) and int(p.max()) < len(names) and (counts > 0).all())
+
+    # 4. SDF at rest, 1 cm
+    t0 = time.perf_counter()
+    g = body.bake_sdf(rest, 0.01, 0.05)
+    wall = (time.perf_counter() - t0) * 1000
+    out["sdf_bake_ms"], out["sdf_wall_ms"], out["sdf_dims"], out["sdf_cell"] = g.bake_ms, wall, list(g.dims), g.cell
+    ymax, ymin = float(rest[:, 1].max()), float(rest[:, 1].min())
+    h = ymax - ymin
+    core = (p == 0) & (rest[:, 1] > ymin + 0.5 * h) & (rest[:, 1] < ymin + 0.8 * h)
+    c0 = rest[core].mean(0)
+    front = c0 + np.array([0, 0, 0.5], np.float32)
+    s_in, s_front = g.sample(c0[None])[0], g.sample(front[None])[0]
+    surf = np.abs(g.sample(rest))
+    out["sdf_centroid"] = [float(x) for x in c0]
+    out["sdf_inside"], out["sdf_front"] = float(s_in), float(s_front)
+    out["sdf_surface_err_p95"], out["sdf_surface_err_max"] = float(np.percentile(surf, 95)), float(surf.max())
+    out["sdf_sign_ok"] = bool(s_in < 0 < s_front)
+    out["sdf_bake_ok"] = bool(g.bake_ms < 1000)
+
+    # 5. girths at rest
+    m = body.measure(rest)
+    out["girth_cm"] = {k: round(v, 2) for k, v in m["girth_cm"].items()}
+    out["level_cm"] = {k: round(v, 2) for k, v in m["level_cm"].items()}
+    out["length_cm"] = {k: round(v, 2) for k, v in m["length_cm"].items()}
+    out["girths_ok"] = all(m["girth_cm"].get(k, 0) > 30 for k in ("waist", "bust", "hip"))
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ M2: patterns
+FIXTURE_DIR = os.environ.get(
+    "TAILOR_FIXTURES",
+    os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "tests", "fixtures", "patterns")))
+
+
+def rest_measure(job: str) -> tuple[dict, str]:
+    """Rest-pose measurements of a job (cached): (dict, json text without the girth loops)."""
+    ent = get_entry(job)
+    with _lock:
+        m = ent.get("measure")
+        if m is None:
+            d = ent["body"].measure(ent["pkg"]["verts"])
+            d.pop("loops", None)
+            m = ent["measure"] = (d, json.dumps(d))
+        return m
+
+
+class PatternReq(BaseModel):
+    preset: str
+    params: Optional[dict[str, float]] = None
+    job: Optional[str] = None       # frame (and fit) from this body's rest-pose measurements
+    fit: bool = False               # PatternFit: size the parameters to the body (needs job)
+    tight: bool = False             # fit the T-shirt tight (knit) instead of casual
+    frame: Optional[dict[str, float]] = None  # explicit frame (cm) instead of the job's
+
+
+def _frame_for(job: Optional[str], frame: Optional[dict], figure: str = "female"):
+    """(frame dict or None, measurements json or None). The frame is the measured BodyShape's (as the arranger sees the body)."""
+    mjson = None
+    if job:
+        d, mjson = rest_measure(job)
+        if frame is None:
+            frame = frame_for_job(job, figure)
+    return frame, mjson
+
+
+@app.get("/api/presets")
+def presets():
+    return {"presets": tailor_rs.presets()}
+
+
+@app.get("/api/schema/{preset}")
+def schema(preset: str):
+    try:
+        return {"preset": preset, "params": tailor_rs.param_schema(preset), "defaults": tailor_rs.default_params(preset)}
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.post("/api/pattern")
+def pattern(req: PatternReq):
+    try:
+        male = any(p["id"] == req.preset and p["body"] == "male" for p in tailor_rs.presets())
+        frame, mjson = _frame_for(req.job, req.frame, "male" if male else "female")
+        params, fit = req.params, None
+        if req.fit:
+            if mjson is None:
+                raise HTTPException(400, "fit needs a job (body measurements)")
+            fit = tailor_rs.fit_params(req.preset, mjson, params, req.tight, frame)
+            params = fit["params"]
+        res = json.loads(tailor_rs.make_pattern(req.preset, params, frame))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    res["fit"] = fit
+    res["job"] = req.job
+    return res
+
+
+@app.get("/api/m2check")
+def m2check(job: str = ""):
+    out: dict = {"job": job or None, "presets": []}
+    frame, mjson, meas = None, None, None
+    if job:
+        meas, mjson = rest_measure(job)
+        frame = frame_for_job(job)
+        out["frame"] = frame
+        out["fit_used"] = {k: round(meas["girth_cm"].get(k, 0.0), 1) for k in ("bust", "waist", "hip", "neck_base", "bicep_L", "bicep_R")}
+        out["fit_used"]["waist_to_hip"] = round(meas["length_cm"].get("waist_to_hip", 0.0), 1)
+        out["fit_used"]["waist_to_crotch"] = round(meas["length_cm"].get("waist_to_crotch", 0.0), 1)
+    worst_strict, worst_gather, worst_fix = 0.0, 0.0, 0.0
+    n_fix = n_fix_ok = 0
+    for p in tailor_rs.presets():
+        pid = p["id"]
+        r = json.loads(tailor_rs.make_pattern(pid))
+        v = r["validation"]
+        ent = {
+            "id": pid, "label": p["label"], "valid": v["ok"], "pieces": len(r["outline"]["pieces"]),
+            "seams": len(r["outline"]["seams"]), "max_seam_diff_pct": v["max_seam_diff_pct"],
+            "max_gather_diff_pct": v["max_gather_diff_pct"], "issues": v["issues"],
+        }
+        worst_strict = max(worst_strict, v["max_seam_diff_pct"])
+        worst_gather = max(worst_gather, v["max_gather_diff_pct"])
+        fx = os.path.join(FIXTURE_DIR, pid + ".json")
+        if os.path.isfile(fx):
+            with open(fx, "r", encoding="utf-8") as f:
+                rep = tailor_rs.pattern_fixture_compare(f.read())
+            ent["fixture"] = {"status": "ok" if rep["ok"] else "fail", "max_dev_cm": rep["max_dev"],
+                              "errors": [e for vr in rep["variants"] for e in vr["errors"]]}
+            n_fix += 1
+            n_fix_ok += 1 if rep["ok"] else 0
+            worst_fix = max(worst_fix, rep["max_dev"])
+        else:
+            ent["fixture"] = {"status": "none"}
+        if mjson is not None:
+            fit = tailor_rs.fit_params(pid, mjson, None, False, frame)
+            fr =json.loads(tailor_rs.make_pattern(pid, fit["params"], frame))
+            ent["fitted"] = {"valid": fr["validation"]["ok"], "report": fit["report"],
+                             "max_seam_diff_pct": fr["validation"]["max_seam_diff_pct"], "issues": fr["validation"]["issues"]}
+        out["presets"].append(ent)
+    out["all_valid"] = all(e["valid"] for e in out["presets"])
+    out["max_seam_diff_pct"] = worst_strict
+    out["max_gather_diff_pct"] = worst_gather
+    out["fixtures_found"], out["fixtures_ok"], out["max_fixture_dev_cm"] = n_fix, n_fix_ok, worst_fix
+    out["fitted_valid"] = all(e["fitted"]["valid"] for e in out["presets"]) if mjson is not None else None
+    out["frame_sane"] = None if frame is None else bool(
+        frame["underarm_y"] > 5 and frame["shoulder_y"] > frame["underarm_y"] + 4 and frame["neck_y"] > frame["shoulder_y"] and frame["shoulder_x"] > 8)
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ M3: garments
+GARMENT_FIXTURE_DIR = os.environ.get(
+    "TAILOR_GARMENT_FIXTURES",
+    os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "tests", "fixtures", "garments")))
+_garment_fixtures: dict[str, dict] = {}
+
+
+def _arm_joints(pkg: dict):
+    """[[x,y,z] shoulder, [x,y,z] elbow] of the left arm (+x) in the bind pose, or None when the rig has other names."""
+    names = pkg["joint_names"]
+    if os.environ.get("TAILOR_NO_RIG"):      # experiments: the SDF estimate of the arm only (Unity's BodyFitter)
+        return None
+    try:
+        sh, el = names.index("LeftArm"), names.index("LeftForeArm")
+    except ValueError:
+        return None
+    bw = pkg["bind_world"]
+    out = [[float(v) for v in bw[sh][:3, 3]], [float(v) for v in bw[el][:3, 3]]]
+    if "LeftHand" in names:
+        out.append([float(v) for v in bw[names.index("LeftHand")][:3, 3]])
+    return out
+
+
+def frame_for_job(job: str, figure: str = "female") -> dict:
+    """The pattern generators' body frame of a job: derived from the measured BodyShape (Unity's BodyFrame(MannequinBody))."""
+    return get_shape(job, figure)[0].frame()
+
+
+def get_shape(job: str, figure: str):
+    """(BodyShape, info) of a job's rest pose for a figure ("female" | "male"); cached with its 8 mm SDF."""
+    ent = get_entry(job)
+    with _lock:
+        sdf8 = ent.get("sdf8")
+        if sdf8 is None:
+            t0 = time.perf_counter()
+            sdf8 = ent["sdf8"] = ent["body"].bake_sdf(ent["pkg"]["verts"], 0.008, 0.06)
+            ent["sdf8_wall_ms"] = (time.perf_counter() - t0) * 1000
+        shapes = ent.setdefault("shapes", {})
+        s = shapes.get(figure)
+        if s is None:
+            t0 = time.perf_counter()
+            try:
+                shape = ent["body"].measure_shape(sdf8, figure, _arm_joints(ent["pkg"]))
+            except ValueError as e:
+                raise HTTPException(400, f"body shape: {e}")
+            s = shapes[figure] = (shape, {"measure_ms": (time.perf_counter() - t0) * 1000, "sdf8_bake_ms": sdf8.bake_ms,
+                                          "report": shape.report})
+        return s
+
+
+class GarmentSpec(BaseModel):
+    preset: str
+    params: Optional[dict[str, float]] = None
+    fit: bool = False
+    tight: bool = False
+
+
+class GarmentsReq(BaseModel):
+    job: str
+    garments: list[GarmentSpec]
+    spacing: float = 1.2            # cm
+    style: str = "grid"             # grid | irregular
+    layering: bool = True           # a top is arranged outside the bottom garment
+    figure: Optional[str] = None    # female | male (default: male if a male-only preset is used)
+
+
+def _pad4(b: bytes) -> bytes:
+    return b + b" " * (-len(b) % 4)
+
+
+def build_arranged(req: GarmentsReq) -> tuple[object, dict]:
+    """Pattern -> mesh -> arrangement for a job. Returns (GarmentSet, meta)."""
+    if not 0.4 <= req.spacing <= 4.0:
+        raise HTTPException(400, "spacing must be in 0.4..4 cm")
+    if req.style not in ("grid", "irregular"):
+        raise HTTPException(400, "style must be grid or irregular")
+    if not req.garments:
+        raise HTTPException(400, "no garments")
+    t_all = time.perf_counter()
+    ent = get_entry(req.job)
+    meas, mjson = rest_measure(req.job)
+    presets = {p["id"]: p for p in tailor_rs.presets()}
+    for g in req.garments:
+        if g.preset not in presets:
+            raise HTTPException(404, f"unknown preset '{g.preset}'")
+    figure = req.figure or ("male" if any(presets[g.preset]["body"] == "male" for g in req.garments) else "female")
+    if figure not in ("female", "male"):
+        raise HTTPException(400, "figure must be female or male")
+    t0 = time.perf_counter()
+    shape, shape_info = get_shape(req.job, figure)
+    shape_ms = (time.perf_counter() - t0) * 1000
+    frame = shape.frame()          # the generators draft on the measured figure, as Unity (BodyFrame(MannequinBody))
+    if os.environ.get("TAILOR_OLD_FRAME"):   # experiments: the landmark estimate of M2
+        frame = tailor_rs.frame_from_measure(mjson)
+    fit_frame = None if os.environ.get("TAILOR_NO_CAPFIT") else frame
+    t0 = time.perf_counter()
+    jsons, fits = [], []
+    for g in req.garments:
+        if g.preset not in presets:
+            raise HTTPException(404, f"unknown preset '{g.preset}'")
+        params, fit = g.params, None
+        try:
+            if g.fit:
+                fit = tailor_rs.fit_params(g.preset, mjson, params, g.tight, fit_frame)
+                params = fit["params"]
+            jsons.append(tailor_rs.make_garment_json(g.preset, params, frame))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        fits.append(fit["report"] if fit else None)
+    pattern_ms = (time.perf_counter() - t0) * 1000
+    sdf = ent["sdf8"]                  # the 8 mm rest-pose field (baked by get_shape): arrangement push-out + start statistics
+    try:
+        gs = tailor_rs.build_garments(jsons, req.spacing, req.style, None, shape, sdf, req.layering)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    meta = {"figure": figure, "shape": shape.params(), "shape_info": shape_info, "fits": fits, "frame": frame,
+            "timing": {"pattern_ms": pattern_ms, "shape_ms": shape_ms, "build_ms": gs.build_ms, "arrange_ms": gs.arrange_ms,
+                       "total_ms": (time.perf_counter() - t_all) * 1000}}
+    return gs, meta
+
+
+_build_cache: OrderedDict = OrderedDict()   # request key -> (GarmentSet, meta); the simulation reuses the last builds
+_build_lock = threading.Lock()
+
+
+def _req_key(req: GarmentsReq) -> str:
+    d = req.model_dump() if hasattr(req, "model_dump") else req.dict()
+    return json.dumps(d, sort_keys=True)
+
+
+def build_cached(req: GarmentsReq) -> tuple[object, dict]:
+    key = _req_key(req)
+    with _build_lock:
+        hit = _build_cache.get(key)
+        if hit is not None:
+            _build_cache.move_to_end(key)
+            return hit
+    res = build_arranged(req)
+    with _build_lock:
+        _build_cache[key] = res
+        while len(_build_cache) > 4:
+            _build_cache.popitem(last=False)
+    return res
+
+
+@app.post("/api/garments")
+def garments(req: GarmentsReq):
+    """Meshed + arranged garments. Binary: uint32 header_len, JSON header (padded to 4 bytes), then
+    float32 positions[V*3], uint32 tris[T*3], uint32 piece_id[V] (global), float32 uv[V*2] (cm), uint32 seam_pairs[S*2],
+    uint8 garment_id[V]. Header: {vcount, tcount, scount, spacing, style, garments: [...], piece_names, stats, ...}."""
+    gs, meta = build_cached(req)
+    pos = np.ascontiguousarray(gs.positions(), dtype="<f4")
+    tris = np.ascontiguousarray(gs.tris(), dtype="<u4")
+    pid = np.ascontiguousarray(gs.piece_ids(), dtype="<u4")
+    uv = np.ascontiguousarray(gs.uv(), dtype="<f4")
+    seams = np.ascontiguousarray(gs.seam_pairs(), dtype="<u4")
+    gid = np.ascontiguousarray(gs.garment_ids(), dtype=np.uint8)
+    header = {"vcount": int(len(pos)), "tcount": int(len(tris)), "scount": int(len(seams)), "spacing": req.spacing,
+              "style": req.style, "garments": gs.garment_info(), "piece_names": gs.piece_names(), "stats": gs.stats(), **meta}
+    hb = _pad4(json.dumps(header).encode("utf-8"))
+    payload = b"".join([struct.pack("<I", len(hb)), hb, pos.tobytes(), tris.tobytes(), pid.tobytes(), uv.tobytes(),
+                        seams.tobytes(), gid.tobytes()])
+    return Response(payload, media_type="application/octet-stream")
+
+
+def _fixture_garment(pid: str):
+    fx = _garment_fixtures.get(pid)
+    if fx is None:
+        path = os.path.join(GARMENT_FIXTURE_DIR, pid + ".json")
+        if not os.path.isfile(path):
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            fx = json.load(f)
+        fx.pop("uv", None)
+        _garment_fixtures[pid] = fx
+    return fx
+
+
+@app.get("/api/m3check")
+def m3check(job: str = ""):
+    """Numeric M3 checks: counts of every preset at 1.2 cm (Grid, default dress-form pattern) against the Unity
+    fixtures + mesh quality; with a job also the fitted shirt + skirt arranged on that body."""
+    out: dict = {"job": job or None, "presets": []}
+    worst_dev = 0.0
+    n_fix = n_fix_ok = 0
+    all_paired, min_angle = True, 1e9
+    for p in tailor_rs.presets():
+        pid = p["id"]
+        js = tailor_rs.make_garment_json(pid)
+        t0 = time.perf_counter()
+        gs = tailor_rs.build_garments([js], 1.2, "grid")
+        ms = (time.perf_counter() - t0) * 1000
+        st = gs.stats()["garments"][0]["mesh"]
+        ent = {"id": pid, "particles": st["particles"], "triangles": st["triangles"], "edges": st["edges"],
+               "bend_total": st["bend_total"], "bend_regular": st["bend_regular"], "bend_seam": st["bend_seam"],
+               "bend_fold": st["bend_fold"], "seam_pairs": st["seam_pairs"], "min_angle_deg": st["min_angle_deg"],
+               "mean_min_angle_deg": st["mean_min_angle_deg"], "seams_fully_paired": st["seams_fully_paired"], "build_ms": ms}
+        all_paired &= bool(st["seams_fully_paired"])
+        min_angle = min(min_angle, st["min_angle_deg"])
+        fx = _fixture_garment(pid)
+        if fx is None:
+            ent["fixture"] = {"status": "none"}
+        else:
+            keys = {"particles": "particles", "triangles": "triangles", "edges": "edges", "bend_total": "bend_total",
+                    "seam_pairs": "seam_pairs"}
+            diffs = {k: [st[k], fx[f]] for k, f in keys.items() if st[k] != fx[f]}
+            dev = max(abs(st[k] - fx[f]) / max(fx[f], 1) for k, f in keys.items())
+            worst_dev = max(worst_dev, dev)
+            n_fix += 1
+            n_fix_ok += 1 if not diffs else 0
+            ent["fixture"] = {"status": "ok" if not diffs else "diff", "unity": {k: fx[f] for k, f in keys.items()},
+                              "diffs": diffs, "max_rel_dev": dev}
+        out["presets"].append(ent)
+    out["fixtures_found"], out["fixtures_ok"], out["max_rel_dev"] = n_fix, n_fix_ok, worst_dev
+    out["all_seams_paired"], out["min_angle_deg"] = all_paired, min_angle
+    if job:
+        req = GarmentsReq(job=job, garments=[GarmentSpec(preset="shirt", fit=True), GarmentSpec(preset="skirt", fit=True)])
+        gs, meta = build_arranged(req)
+        st = gs.stats()
+        out["arranged"] = {"meta": meta, "garments": [
+            {"id": g["id"], "particles": g["mesh"]["particles"], "seam_pairs": g["mesh"]["seam_pairs"], "arrange": g["arrange"],
+             "build_profile": g["build_profile"]} for g in st["garments"]]}
+        a = [g["arrange"] for g in st["garments"]]
+        out["penetration_frac"] = max(x["penetration_frac"] for x in a)
+        out["seam_gap_max_cm"] = max(x["seam_gap_max_cm"] for x in a)
+        out["strain_mean_pct"] = sum(x["strain_mean_pct"] for x in a) / len(a)
+        out["strain_max_pct"] = max(x["strain_max_pct"] for x in a)
+        out["timing"] = meta["timing"]
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ M4: simulation
+def make_simulation(req: GarmentsReq, params: Optional[dict] = None):
+    """Build + arrange the garments of `req` on its job (cached) and start a `tailor_rs.Simulation` on the rest-pose SDF
+    (8 mm cell). Returns (sim, meta); meta = the build meta + {"floor_y", "particles"}."""
+    gs, meta = build_cached(req)
+    ent = get_entry(req.job)
+    sdf = ent["sdf8"]                                  # baked by get_shape() during the build
+    floor_y = float(meta["shape"]["frame"]["floor_y"])
+    p = {"floor_y": floor_y}
+    p.update(params or {})
+    sim = tailor_rs.Simulation(gs, sdf, json.dumps(p))
+    return sim, {**meta, "floor_y": floor_y, "particles": sim.n_particles, "spacing": req.spacing}
+
+
+class SimWorker(threading.Thread):
+    """One simulation of a websocket session. All Rust calls happen on this thread (commands arrive through a queue);
+    the event loop only picks up the latest published frame / the queued JSON messages."""
+
+    PUBLISH_DT = 1.0 / 30.0       # frames are streamed at ~30 fps (the sim itself may step faster and skips ahead)
+    STATS_DT = 0.5
+
+    def __init__(self):
+        super().__init__(daemon=True, name="sim-worker")
+        import queue
+        self._queue = queue
+        self.cmds = queue.Queue()
+        self.msgs = []                  # JSON messages for the client (list append/swap is atomic enough under the GIL)
+        self.latest = None              # (seq, bytes)
+        self._seq = 0
+        self.sim = None
+        self.running = False
+        self.max_fps = 60.0             # simulated frames per second (0 = as fast as possible)
+        self.stopping = False
+
+    # ---- called from the event loop
+    def send(self, cmd: dict):
+        self.cmds.put(cmd)
+
+    def stop(self):
+        self.stopping = True
+        self.cmds.put({"cmd": "_stop"})
+
+    def drain(self) -> list:
+        out, self.msgs = self.msgs, []
+        return out
+
+    # ---- worker thread
+    def _publish(self):
+        sim = self.sim
+        self._seq += 1
+        self.latest = (self._seq, struct.pack("<II", sim.frame, sim.n_particles) + sim.frame_bytes())
+
+    def _stats(self):
+        st = self.sim.stats()
+        st["type"] = "stats"
+        st["running"] = self.running
+        self.msgs.append(st)
+
+    def _handle(self, c: dict):
+        cmd = c.get("cmd")
+        try:
+            if cmd == "init":
+                self.running = False
+                req = GarmentsReq(job=c["job"], garments=[GarmentSpec(**g) for g in c["garments"]], spacing=c.get("spacing", 1.2),
+                                  style=c.get("style", "grid"), layering=c.get("layering", True), figure=c.get("figure"))
+                t0 = time.perf_counter()
+                self.sim, meta = make_simulation(req, c.get("params"))
+                self.max_fps = float(c.get("max_fps", 60.0))
+                self.msgs.append({"type": "ready", "particles": self.sim.n_particles, "params": json.loads(self.sim.params_json()),
+                                  "setup_ms": (time.perf_counter() - t0) * 1000, "floor_y": meta["floor_y"]})
+                self._publish()
+                self._stats()
+                self.running = bool(c.get("start", False))
+            elif self.sim is None:
+                self.msgs.append({"type": "error", "message": "no simulation: send init first"})
+            elif cmd == "start":
+                self.running = True
+            elif cmd == "pause":
+                self.running = False
+                self._publish()
+                self._stats()
+            elif cmd == "reset":
+                self.sim.reset()
+                self._publish()
+                self._stats()
+            elif cmd == "step":
+                self.sim.step(int(c.get("n", 1)))
+                self._publish()
+                self._stats()
+            elif cmd == "params":
+                p = c.get("params", {})
+                if "max_fps" in p:
+                    self.max_fps = float(p.pop("max_fps"))
+                if p:
+                    self.sim.set_params(json.dumps(p))
+                self.msgs.append({"type": "params", "params": json.loads(self.sim.params_json())})
+        except Exception as e:  # report to the client, keep the session alive
+            self.running = False
+            detail = getattr(e, "detail", None) or str(e)
+            self.msgs.append({"type": "error", "message": f"{cmd}: {detail}"})
+
+    def run(self):
+        next_pub = next_stats = 0.0
+        while not self.stopping:
+            active = self.sim is not None and self.running
+            try:
+                c = self.cmds.get(timeout=0 if active else 0.1)
+            except self._queue.Empty:
+                c = None
+            while c is not None:
+                if c.get("cmd") == "_stop":
+                    return
+                self._handle(c)
+                try:
+                    c = self.cmds.get_nowait()
+                except self._queue.Empty:
+                    c = None
+            if self.sim is None or not self.running:
+                continue
+            t0 = time.perf_counter()
+            self.sim.step(1)
+            now = time.perf_counter()
+            if now >= next_pub:
+                self._publish()
+                next_pub = now + self.PUBLISH_DT
+            if now >= next_stats:
+                self._stats()
+                next_stats = now + self.STATS_DT
+            if self.max_fps > 0:
+                rest = 1.0 / self.max_fps - (time.perf_counter() - t0)
+                if rest > 0:
+                    time.sleep(rest)
+
+
+@app.websocket("/ws/sim")
+async def ws_sim(ws: WebSocket):
+    """Simulation stream. Client -> server (JSON text): {cmd: "init", job, garments:[{preset, params?, fit?, tight?}],
+    spacing?, style?, layering?, figure?, params?, start?, max_fps?} (also restarts the simulation), {cmd: "start"},
+    {cmd: "pause"}, {cmd: "reset"}, {cmd: "step", n}, {cmd: "params", params: {...}} (SimParams fields: substeps,
+    bend_scale, friction_scale, gravity_scale, self_collision, slow_motion, ..., max_fps).
+    Server -> client: binary frames `uint32 frame, uint32 n, float32 pos[n*3], float32 strain[n]` at ~30 fps and JSON
+    {type: "ready" | "stats" | "params" | "error", ...} (stats ~2 per second)."""
+    await ws.accept()
+    worker = SimWorker()
+    worker.start()
+
+    async def pump():
+        seq = 0
+        while True:
+            for m in worker.drain():
+                await ws.send_text(json.dumps(m))
+            fr = worker.latest
+            if fr is not None and fr[0] != seq:
+                seq = fr[0]
+                await ws.send_bytes(fr[1])
+            await asyncio.sleep(0.008)
+
+    task = asyncio.create_task(pump())
+    try:
+        while True:
+            worker.send(json.loads(await ws.receive_text()))
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        task.cancel()
+        worker.stop()
+
+
+@app.get("/api/m4check")
+def m4check():
+    """Result of the last `cargo test -p tailor-sim` run of the Unity trajectory comparison (written by the test)."""
+    path = os.path.join(os.path.dirname(__file__), "..", "..", "tests", "fixtures", "sim", "unity_check.json")
+    if not os.path.isfile(path):
+        return {"found": False}
+    with open(path, "r", encoding="utf-8") as f:
+        return {"found": True, **json.load(f)}
+
+
+@app.get("/")
+def index():
+    return FileResponse(os.path.join(WEB_DIR, "index.html"))
+
+
+app.mount("/", StaticFiles(directory=WEB_DIR), name="web")

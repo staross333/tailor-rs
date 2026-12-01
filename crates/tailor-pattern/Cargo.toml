@@ -1,0 +1,9 @@
+[package]
+name = "tailor-pattern"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tailor-geom = { path = "../tailor-geom" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

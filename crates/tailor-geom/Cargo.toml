@@ -1,0 +1,7 @@
+[package]
+name = "tailor-geom"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam = { version = "0.34", features = ["serde"] }

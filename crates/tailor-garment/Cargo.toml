@@ -1,0 +1,12 @@
+[package]
+name = "tailor-garment"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tailor-geom = { path = "../tailor-geom" }
+tailor-pattern = { path = "../tailor-pattern" }
+tailor-body = { path = "../tailor-body" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rayon = "1.10"

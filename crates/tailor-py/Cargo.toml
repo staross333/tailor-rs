@@ -1,0 +1,23 @@
+[package]
+name = "tailor-py"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "tailor_rs"
+crate-type = ["cdylib"]
+
+[features]
+# Enabled by maturin (pyproject.toml); disabled for `cargo test --workspace` so linking works.
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+tailor-geom = { path = "../tailor-geom" }
+tailor-body = { path = "../tailor-body" }
+tailor-pattern = { path = "../tailor-pattern" }
+tailor-garment = { path = "../tailor-garment" }
+tailor-sim = { path = "../tailor-sim" }
+serde = "1"
+serde_json = "1"
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+numpy = "0.30"

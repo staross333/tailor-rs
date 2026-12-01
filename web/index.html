@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tailor RS</title>
+<link rel="stylesheet" href="/style.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="view"><div id="hud">Tailor RS</div></div>
+<div id="pat">
+  <div id="pat-bar">
+    <button id="pat-fit" class="small">Fit view</button>
+    <label><input type="checkbox" id="pat-edges" checked> edge #</label>
+    <label><input type="checkbox" id="pat-seams" checked> seams</label>
+    <label><input type="checkbox" id="pat-grid" checked> grid</label>
+    <label><input type="checkbox" id="pat-mesh"> mesh</label>
+    <span class="mut" id="pat-info"></span>
+  </div>
+  <div id="pat-box"></div>
+</div>
+<div id="side">
+  <h1>Tailor RS <small>Pattern Studio</small></h1>
+
+  <div id="statusbox">
+    <h2>M0 checks</h2>
+    <div class="chk" id="chk-server"><span class="ico">?</span><span class="txt">server up</span></div>
+    <div class="chk" id="chk-rs"><span class="ico">?</span><span class="txt">tailor_rs imported</span></div>
+    <div class="chk" id="chk-body"><span class="ico">?</span><span class="txt">body loaded (expect 18,056 verts)</span></div>
+    <div class="chk" id="chk-stream"><span class="ico">?</span><span class="txt">Rust stream fps</span></div>
+    <h2>M1 checks</h2>
+    <div class="chk" id="chk-lbsrest"><span class="ico">?</span><span class="txt">Rust LBS rest pose = package rest verts (load a body)</span></div>
+    <div class="chk" id="chk-lbsref"><span class="ico">?</span><span class="txt">Rust LBS = numpy reference on a walk frame</span></div>
+    <div class="chk" id="chk-sdfsign"><span class="ico">?</span><span class="txt">SDF sign: torso centre &lt; 0, 0.5 m in front &gt; 0</span></div>
+    <div class="chk" id="chk-sdfbake"><span class="ico">?</span><span class="txt">SDF bake time at 1 cm (&lt; 1 s)</span></div>
+    <div class="chk" id="chk-girths"><span class="ico">?</span><span class="txt">girths: waist / bust / hip</span></div>
+    <div class="chk" id="chk-parts"><span class="ico">?</span><span class="txt">every vertex has a body part</span></div>
+    <div class="chk" id="chk-anim"><span class="ico">?</span><span class="txt">animation playback (Animate tab)</span></div>
+    <h2>M2 checks</h2>
+    <div class="chk" id="chk-m2valid"><span class="ico">?</span><span class="txt">all presets valid (closed, CCW, simple)</span></div>
+    <div class="chk" id="chk-m2seam"><span class="ico">?</span><span class="txt">seam length mismatch max</span></div>
+    <div class="chk" id="chk-m2fix"><span class="ico">?</span><span class="txt">Unity fixtures match</span></div>
+    <div class="chk" id="chk-m2fit"><span class="ico">?</span><span class="txt">fit params for the loaded body (load a body)</span></div>
+    <h2>M3 checks</h2>
+    <div class="chk" id="chk-m3count"><span class="ico">?</span><span class="txt">counts vs Unity fixtures (particles, triangles, edges, hinges, seam pairs)</span></div>
+    <div class="chk" id="chk-m3angle"><span class="ico">?</span><span class="txt">min triangle angle; every seam paired</span></div>
+    <div class="chk" id="chk-m3pen"><span class="ico">?</span><span class="txt">initial body penetration (load a body)</span></div>
+    <div class="chk" id="chk-m3gap"><span class="ico">?</span><span class="txt">initial seam gap (cm)</span></div>
+    <div class="chk" id="chk-m3strain"><span class="ico">?</span><span class="txt">initial strain of the arranged pieces</span></div>
+    <div class="chk" id="chk-m3time"><span class="ico">?</span><span class="txt">arrange + mesh build time</span></div>
+    <h2>M4 checks</h2>
+    <div class="chk" id="chk-m4unity"><span class="ico">?</span><span class="txt">Unity trajectory match (cargo test -p tailor-sim)</span></div>
+    <div class="chk" id="chk-m4strain"><span class="ico">?</span><span class="txt">drape avg strain after 300 frames (press Simulate)</span></div>
+    <div class="chk" id="chk-m4gap"><span class="ico">?</span><span class="txt">max seam gap after 300 frames</span></div>
+    <div class="chk" id="chk-m4pen"><span class="ico">?</span><span class="txt">body penetration (% of particles)</span></div>
+    <div class="chk" id="chk-m4time"><span class="ico">?</span><span class="txt">ms per frame</span></div>
+  </div>
+
+  <div class="seg" id="tabs">
+    <button data-tab="tailor" class="on">1 Tailor</button>
+    <button data-tab="animate">2 Animate</button>
+    <button data-tab="retopo">3 Retopo</button>
+  </div>
+
+  <div class="tab" id="tab-tailor">
+    <h2>Body</h2>
+    <div class="row"><select id="jobs" style="flex:1;width:auto;min-width:0"></select></div>
+    <div class="row"><button id="loadbody">Load body</button><span id="bodyinfo" class="mut"></span></div>
+
+    <h2>Garments</h2>
+    <div class="row"><span class="mut" style="flex:0 0 56px">Figure</span>
+      <select id="figure" style="flex:1;min-width:0"><option value="any">any (show all)</option><option value="female">female</option><option value="male">male</option></select></div>
+    <div id="slots"></div>
+
+    <h2>Mesh</h2>
+    <div class="row"><span class="mut" style="flex:0 0 56px">Spacing</span>
+      <input type="range" id="mesh-sp" min="0.6" max="3" step="0.1" value="1.2" style="flex:1">
+      <span id="mesh-spval" class="mono">1.2 cm</span></div>
+    <div class="row"><span class="mut" style="flex:0 0 56px">Style</span>
+      <select id="mesh-style" style="flex:1;min-width:0"><option value="grid">Grid (warp / weft lattice)</option><option value="irregular">Irregular (blue noise)</option></select></div>
+    <div class="row"><button id="mesh-build" class="small">Build &amp; arrange</button>
+      <label style="flex:0 0 auto"><input type="checkbox" id="mesh-auto" checked> auto</label></div>
+    <div id="meshinfo" class="mut small">load a body to build and arrange the garment meshes</div>
+    <div class="row"><label><input type="checkbox" id="g3d-show" checked> show garments in 3D</label>
+      <label><input type="checkbox" id="g3d-transp"> transparent</label></div>
+    <div class="row"><label><input type="checkbox" id="g3d-wire"> wireframe</label>
+      <label><input type="checkbox" id="g3d-seams" checked> seam guides</label></div>
+    <div class="mut small">2D view: "mesh" in its toolbar draws the triangulation of every piece. Colour in 3D = piece.</div>
+
+    <h2>Simulation</h2>
+    <div class="row">
+      <button id="sim-start">Simulate</button><button id="sim-pause" disabled>Pause</button><button id="sim-reset" disabled>Reset</button>
+    </div>
+    <div id="sim-info" class="mut small">build the garments (load a body), then Simulate: zip seams, settle, drape (CPU solver, server thread)</div>
+    <div id="sim-stats" class="mut small mono"></div>
+    <div class="sl"><div class="sl-h"><span>Substeps</span><span class="mono"><span id="sim-subval">auto</span> <label><input type="checkbox" id="sim-auto" checked> auto</label></span></div>
+      <input type="range" id="sim-sub" min="8" max="120" step="1" value="30"></div>
+    <div class="sl"><div class="sl-h"><span>Bending scale</span><span class="mono" id="sim-bendval">1.00x</span></div>
+      <input type="range" id="sim-bend" min="0.05" max="4" step="0.05" value="1"></div>
+    <div class="sl"><div class="sl-h"><span>Body friction</span><span class="mono" id="sim-fricval">1.00x</span></div>
+      <input type="range" id="sim-fric" min="0" max="2" step="0.05" value="1"></div>
+    <div class="sl"><div class="sl-h"><span>Gravity</span><span class="mono" id="sim-gravval">1.00x</span></div>
+      <input type="range" id="sim-grav" min="0" max="2" step="0.05" value="1"></div>
+    <div class="sl"><div class="sl-h"><span>Slow motion</span><span class="mono" id="sim-slowval">1.0x</span></div>
+      <input type="range" id="sim-slow" min="1" max="4" step="0.5" value="1"></div>
+    <div class="row"><label><input type="checkbox" id="sim-self" checked> self-collision</label>
+      <label><input type="checkbox" id="sim-strain"> strain colours</label></div>
+    <div class="mut small">Strain colours: blue 0% - green 3% - red &gt;= 15% (largest edge strain at each particle). The body stays shown.</div>
+
+    <h2>Body checks</h2>
+    <div class="mut" id="poseinfo">pose: rest</div>
+
+    <div class="row"><label><input type="checkbox" id="showparts"> Show parts</label></div>
+    <div id="legend"></div>
+
+    <div class="row"><label><input type="checkbox" id="showmeas"> Draw girth loops + landmarks</label></div>
+    <div class="row"><button id="measnow" class="small">Measure now</button><span id="measinfo" class="mut"></span></div>
+    <div id="meastable"></div>
+
+    <div class="row"><label><input type="checkbox" id="showsdf"> SDF slice</label></div>
+    <div class="row">
+      <input type="range" id="sdfy" min="0" max="2" step="0.01" value="1.00" style="flex:1">
+      <span id="sdfyval" class="mono">1.00 m</span>
+    </div>
+    <div id="sdfinfo" class="mut"></div>
+    <div class="mut small">blue = inside, red = outside, white line = surface (d = 0), faint lines every 5 cm</div>
+
+    <h2>Rust stream test</h2>
+    <div class="row"><label><input type="checkbox" id="stream"> stream WaveCloth from Rust (/ws/wave)</label></div>
+    <div id="streaminfo" class="mut"></div>
+  </div>
+
+  <div class="tab" id="tab-animate" hidden>
+    <h2>Animation</h2>
+    <div class="row">
+      <select id="clip" style="flex:1;width:auto;min-width:0"><option value="">(rest pose)</option></select>
+      <label style="flex:0 0 auto"><input type="checkbox" id="inplace"> in place</label>
+    </div>
+    <div class="row">
+      <button id="play" disabled>Play</button>
+      <span id="animinfo" class="mut"></span>
+    </div>
+    <div class="row">
+      <input type="range" id="frame" min="0" max="0" step="1" value="0" style="flex:1" disabled>
+      <span id="framelbl" class="mono">0 / 0</span>
+    </div>
+    <div id="fpsinfo" class="mut"></div>
+    <p class="mut small">Frames are posed by the Rust LBS (top-8 weights) and prefetched in the background. Measurements
+      and the SDF slice (Tailor tab, "Body checks") follow the current frame.</p>
+  </div>
+  <div class="tab" id="tab-retopo" hidden><p class="mut">Retopo: coming in M6.</p></div>
+</div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
