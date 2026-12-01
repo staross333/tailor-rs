@@ -845,7 +845,7 @@ class SimWorker(threading.Thread):
                                   style=c.get("style", "grid"), layering=c.get("layering", True), figure=c.get("figure"))
                 t0 = time.perf_counter()
                 self.sim, meta = make_simulation(req, c.get("params"))
-                self.job, self.rec = req.job, None
+                self.job, self.rec, self.req = req.job, None, req
                 self.max_fps = float(c.get("max_fps", 60.0))
                 self.msgs.append({"type": "ready", "particles": self.sim.n_particles, "params": json.loads(self.sim.params_json()),
                                   "setup_ms": (time.perf_counter() - t0) * 1000, "floor_y": meta["floor_y"]})
@@ -886,12 +886,15 @@ class SimWorker(threading.Thread):
                 self._publish()
                 self._stats()
                 self.msgs.append({"type": "rec", "state": "reset"})
+            elif cmd == "skin":
+                self._skin(float(c.get("retopo_spacing", 2.5)))
             elif cmd == "rec_frame":
                 r = self.rec
                 if r is not None and r["frames"]:
                     i = max(0, min(int(c.get("f", 0)), len(r["frames"]) - 1))
                     self._seq += 1
-                    self.latest = (self._seq, struct.pack("<II", i, self.sim.n_particles) + r["frames"][i])
+                    # high bit = recorded clip frame i (the retopo view skins the game mesh for that frame)
+                    self.latest = (self._seq, struct.pack("<II", 0x80000000 | i, self.sim.n_particles) + r["frames"][i])
             elif cmd == "params":
                 p = c.get("params", {})
                 if "max_fps" in p:
@@ -966,6 +969,27 @@ class SimWorker(threading.Thread):
         self.msgs.append(msg)
         if r["k"] >= r["keys"] - 1:
             self._rec_finish(stopped=False)
+
+    def _skin(self, retopo_spacing: float):
+        """Skin the game mesh of this simulation's garments with the recording; the result is fetched over HTTP."""
+        from . import retopo as rt_mod, skin as skin_mod
+        r = self.rec
+        if r is None or not r["done"] or not r["frames"]:
+            raise ValueError("record a clip first (Animate tab)")
+        t0 = time.perf_counter()
+        gs, _ = build_cached(self.req)
+        rt = rt_mod.build(gs, retopo_spacing)
+        mats = get_clip(self.job, r["clip"], r["in_place"])["mats"]
+        sk = skin_mod.skin_retopo(rt, r["x0"], r["frames"], mats, get_entry(self.job)["pkg"], nearest_vertex)
+        token = f"{id(self):x}-{self._seq}"
+        extra = {"token": token, "clip": r["clip"], "in_place": r["in_place"], "fps": r["fps"],
+                 "retopo_spacing": retopo_spacing, "ms": (time.perf_counter() - t0) * 1000}
+        with _lock:
+            _skins.clear()                                 # one at a time (a few MB)
+            _skins[token] = skin_mod.payload(sk, extra)
+        msg = json.loads(_skins[token][4:4 + struct.unpack("<I", _skins[token][:4])[0]])
+        msg["type"] = "skin"
+        self.msgs.append(msg)
 
     def _rec_finish(self, stopped: bool, analyse: bool = True):
         r = self.rec
@@ -1093,6 +1117,19 @@ def retopo_route(req: RetopoReq):
     except ValueError as e:
         raise HTTPException(400, str(e))
     return Response(rt_mod.payload(rt, {"sim_vertices": gs.vertex_count, "spacing": req.spacing}), media_type="application/octet-stream")
+
+
+_skins: dict[str, bytes] = {}
+
+
+@app.get("/api/skin/{token}")
+def skin_route(token: str):
+    """The skinned game mesh of the last `skin` command (`tailor_app.skin.payload` documents the layout)."""
+    with _lock:
+        b = _skins.get(token)
+    if b is None:
+        raise HTTPException(404, "unknown skin token (skin again)")
+    return Response(b, media_type="application/octet-stream")
 
 
 @app.get("/")

@@ -696,7 +696,7 @@ function showGarmentMesh(m) {
 /** What the simulation drives: particle positions (same order as the mesh) and a strain colour overlay. */
 const GarmentView = {
   has() { return !!garmentMesh; },
-  setPositions(arr) {
+  setPositions(arr, recFrame = -1) {
     if (!garmentMesh || arr.length !== garmentMesh.geometry.attributes.position.array.length) return;
     const geo = garmentMesh.geometry, pa = geo.attributes.position;
     pa.array.set(arr);
@@ -711,7 +711,7 @@ const GarmentView = {
       sp.needsUpdate = true;
     }
     // the retopo view (retopo.js) poses its game mesh from whatever positions the cloth shows (live sim, recording)
-    document.dispatchEvent(new CustomEvent('tailor:clothpos', { detail: { pos: arr } }));
+    document.dispatchEvent(new CustomEvent('tailor:clothpos', { detail: { pos: arr, recFrame } }));
   },
   /** strain: Float32Array per particle (fraction) or null = piece colours again. blue 0% -> green 3% -> red >= 15%. */
   setStrain(strain) {

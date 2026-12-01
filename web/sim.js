@@ -99,7 +99,8 @@ function onMessage(ev) {
     const frame = dv.getUint32(0, true), n = dv.getUint32(4, true);
     const pos = new Float32Array(ev.data, 8, n * 3);
     S.lastFrame = frame;
-    S.view.setPositions(pos);
+    // high bit set = recorded clip frame (playback), else a live / recording-in-progress simulation frame
+    S.view.setPositions(pos, frame >= 0x80000000 ? frame - 0x80000000 : -1);
     if (R.devOn && R.dev && R.dev.length === n) S.view.setStrain(R.dev);
     else if (S.strainOn) S.view.setStrain(new Float32Array(ev.data, 8 + n * 12, n));
     S.recvN++;
@@ -128,7 +129,10 @@ function onMessage(ev) {
     $('rec-dev-info').textContent = `motion vs skinning (max over the recording): ${(m.under_1cm * 100).toFixed(0)}% of the cloth ` +
       `stays within 1 cm (skinnable), ${(m.under_2cm * 100).toFixed(0)}% within 2 cm; median ${m.p50_cm.toFixed(1)} cm, max ${m.max_cm.toFixed(1)} cm`;
     $('rec-dev').disabled = false;
+  } else if (m.type === 'skin') {
+    document.dispatchEvent(new CustomEvent('tailor:skin', { detail: m }));
   } else if (m.type === 'error') {
+    if (m.message.startsWith('skin:')) document.dispatchEvent(new CustomEvent('tailor:skin', { detail: { error: m.message } }));
     setInfo('error: ' + m.message);
     S.running = false;
     buttons();
@@ -198,7 +202,12 @@ export const Sim = {
       send({ cmd: 'record', clip: $('clip').value, in_place: $('inplace').checked, seconds: +$('rec-sec').value });
     };
     $('rec-stop').onclick = () => send({ cmd: 'rec_stop' });
-    $('rec-reset').onclick = () => { send({ cmd: 'pause' }); S.running = false; send({ cmd: 'rec_reset' }); buttons(); };
+    // other tabs talk to the simulation worker through events (retopo.js: skin)
+    document.addEventListener('tailor:simcmd', (e) => {
+      if (!S.ready) { document.dispatchEvent(new CustomEvent('tailor:skin', { detail: { error: 'no simulation: drape first (Tailor tab)' } })); return; }
+      send(e.detail);
+    });
+    $('rec-reset').onclick =() => { send({ cmd: 'pause' }); S.running = false; send({ cmd: 'rec_reset' }); buttons(); };
     $('rec-dev').onchange = () => {
       R.devOn = $('rec-dev').checked;
       if (R.devOn && R.dev) S.view.setStrain(R.dev); else if (!S.strainOn) S.view.setStrain(null);

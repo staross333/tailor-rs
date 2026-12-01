@@ -8,7 +8,62 @@ const OFFSET = 0.004; // m, along the vertex normals (the wire / patch mesh sits
 const R = {
   ctx: null, data: null, req: null, busy: false, again: false, timer: 0, seq: 0, cloth: null, active: false, stale: false,
   mesh: null, wire: null, group: null, P: null, N: null, Q: null, meshPos: null, raf: 0, lastPos: null,
+  skin: null, w: null, recFrame: -1, patchCol: null,   // export prep: skinned game mesh + per-vertex sim weight
 };
+
+function parseSkin(buf) {
+  const hlen = new DataView(buf).getUint32(0, true);
+  const hdr = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hlen)));
+  let off = 4 + hlen;
+  const take = (Type, n) => { const a = new Type(buf, off, n); off += n * 4; return a; };
+  const M = hdr.mcount, F = hdr.frames, K = hdr.influences;
+  return { hdr, M, F, dev: take(Float32Array, M), devMean: take(Float32Array, M), jidx: take(Uint32Array, M * K),
+    jw: take(Float32Array, M * K), bind: take(Float32Array, M * 3), skinned: take(Float32Array, F * M * 3) };
+}
+
+/** The skin belongs to the shown game mesh (same vertex count and size)? */
+function skinOk() {
+  return !!(R.skin && R.data && R.skin.M === R.data.hdr.mcount && Math.abs(R.skin.hdr.retopo_spacing - R.data.hdr.spacing_cm) < 1e-3);
+}
+
+/** sim weight per game vertex = smoothstep(lo, hi, deviation) */
+function updateWeights() {
+  $('rt-loval').textContent = (+$('rt-lo').value).toFixed(1) + ' cm';
+  $('rt-hival').textContent = (+$('rt-hi').value).toFixed(1) + ' cm';
+  if (!R.skin) { R.w = null; $('rt-wstats').textContent = ''; recolor(); return; }
+  const lo = +$('rt-lo').value / 100, hi = Math.max(+$('rt-hi').value / 100, lo + 1e-3), d = R.skin.dev, M = R.skin.M;
+  R.w = new Float32Array(M);
+  let n0 = 0, n1 = 0;
+  for (let i = 0; i < M; i++) {
+    const t = Math.min(1, Math.max(0, (d[i] - lo) / (hi - lo)));
+    const w = t * t * (3 - 2 * t);
+    R.w[i] = w;
+    if (w <= 0) n0++; else if (w >= 1) n1++;
+  }
+  const pc = (x) => (100 * x / M).toFixed(0) + '%';
+  $('rt-wstats').textContent = `game vertices: ${pc(n0)} skinned only, ${pc(M - n0 - n1)} blended, ${pc(n1)} fully simulated ` +
+    `(sim distance median ${R.skin.hdr.p50_cm.toFixed(1)} cm, max ${R.skin.hdr.max_cm.toFixed(1)} cm)`;
+  recolor();
+  repose();
+}
+
+function recolor() {
+  if (!R.mesh || !R.patchCol) return;
+  const ca = R.mesh.geometry.attributes.color;
+  if ($('rt-wcol').checked && R.w && skinOk()) {
+    const tris = R.data.tris, c = ca.array;
+    for (let k = 0; k < tris.length; k++) {
+      const w = R.w[tris[k]];
+      c[3 * k] = 0.15 + 0.8 * w; c[3 * k + 1] = 0.35 * (1 - Math.abs(2 * w - 1)) + 0.1; c[3 * k + 2] = 0.95 - 0.8 * w;
+    }
+  } else ca.array.set(R.patchCol);
+  ca.needsUpdate = true;
+}
+
+function repose() {
+  const p = R.ctx && R.ctx.positions();
+  if (p) poseSoon(p, R.recFrame);
+}
 
 function hsv(h, s, v) {
   const i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s);
@@ -52,9 +107,10 @@ function buildObjects() {
     const c = hsv(((d.patch[t >> 1] * 0.618) % 1), 0.35, 0.95);
     for (let k = 0; k < 3; k++) col.set(c, 9 * t + 3 * k);
   }
+  R.patchCol = col.slice();
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(R.meshPos, 3).setUsage(THREE.DynamicDrawUsage));
-  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3).setUsage(THREE.DynamicDrawUsage));
   g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(T * 9), 3).setUsage(THREE.DynamicDrawUsage));
   R.mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
     vertexColors: true, side: THREE.DoubleSide, roughness: 0.8, metalness: 0, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
@@ -73,11 +129,20 @@ function buildObjects() {
 }
 
 /** Retopo vertex positions from the simulation positions `pos` (N x 3). */
-function pose(pos) {
+function pose(pos, recFrame) {
   const d = R.data, M = d.hdr.mcount, P = R.P, idx = d.locIdx, bw = d.locBary;
   for (let m = 0; m < M; m++) {
     const a = 3 * idx[3 * m], b = 3 * idx[3 * m + 1], c = 3 * idx[3 * m + 2], w0 = bw[3 * m], w1 = bw[3 * m + 1], w2 = bw[3 * m + 2];
     for (let k = 0; k < 3; k++) P[3 * m + k] = w0 * pos[a + k] + w1 * pos[b + k] + w2 * pos[c + k];
+  }
+  // recorded clip frame + skin: skinned + weight x (simulated - skinned)
+  const mo = $('rt-motion').value;
+  if (skinOk() && R.w && recFrame >= 0 && recFrame < R.skin.F && mo !== 'sim') {
+    const S = R.skin.skinned, base = recFrame * M * 3, w = R.w;
+    for (let m = 0; m < M; m++) {
+      const t = mo === 'skin' ? 0 : w[m];
+      for (let k = 0; k < 3; k++) { const s = S[base + 3 * m + k]; P[3 * m + k] = s + t * (P[3 * m + k] - s); }
+    }
   }
   // smooth vertex normals (area weighted) -> lift
   const N = R.N, Q = R.Q, tris = d.tris, T = d.hdr.tcount;
@@ -104,11 +169,11 @@ function flush() {
   R.raf = 0;
   if (!R.data || !R.group || !R.lastPos || !R.group.visible) return;
   if (R.lastPos.length / 3 !== R.data.hdr.sim_vertices) return;
-  pose(R.lastPos);
+  pose(R.lastPos, R.recFrame);
 }
 
-function poseSoon(pos) {
-  R.lastPos = pos;
+function poseSoon(pos, recFrame = R.recFrame) {
+  R.lastPos = pos; R.recFrame = recFrame;
   if (!R.raf) R.raf = requestAnimationFrame(flush);
 }
 
@@ -131,6 +196,41 @@ function applyView() {
     const p = R.ctx.positions();
     if (p) poseSoon(p);
   }
+}
+
+// ---- skinning: ask the sim worker (it has the recording), then fetch the result
+function requestSkin() {
+  if (!quadTopology() || !R.data) { $('rt-skin-info').textContent = 'build the quad game mesh first'; return; }
+  $('rt-skin-info').textContent = 'skinning...';
+  $('rt-skin').disabled = true;
+  document.dispatchEvent(new CustomEvent('tailor:simcmd', { detail: { cmd: 'skin', retopo_spacing: R.data.hdr.spacing_cm } }));
+}
+
+async function onSkin(m) {
+  $('rt-skin').disabled = false;
+  if (m.error) { $('rt-skin-info').textContent = m.error; return; }
+  try {
+    const r = await fetch('/api/skin/' + m.token);
+    if (!r.ok) throw new Error(r.status + ' ' + (await r.text()));
+    R.skin = parseSkin(await r.arrayBuffer());
+    const h = R.skin.hdr;
+    $('rt-skin-info').textContent = `${h.clip}${h.in_place ? ' (in place)' : ''}: ${h.mcount} vertices x ${h.frames} frames, ` +
+      `${h.influences} bones max · ${h.ms.toFixed(0)} ms`;
+    updateWeights();
+    syncPlay();
+    // show the current recorded frame with the skin
+    if (!$('frame').disabled) $('frame').dispatchEvent(new Event('input'));
+  } catch (e) { $('rt-skin-info').textContent = 'skin error: ' + e; }
+}
+
+// playback = the Animate tab's (body + recorded cloth); mirrored here
+function syncPlay() {
+  $('rt-play').disabled = $('play').disabled;
+  $('rt-play').textContent = $('play').textContent;
+  $('rt-frame').disabled = $('frame').disabled;
+  $('rt-frame').max = $('frame').max;
+  $('rt-frame').value = $('frame').value;
+  $('rt-framelbl').textContent = $('frame').disabled ? '-' : `${$('frame').value} / ${$('frame').max}`;
 }
 
 function applyFlat() {
@@ -195,7 +295,8 @@ async function build() {
       R.data = data; R.req = base; R.stale = false;
       buildObjects();
       R.ctx.patternView()?.setRetopo(maps2d());
-      applyView(); applyFlat(); summary();
+      applyView(); applyFlat(); summary(); recolor();
+      if (R.skin && !skinOk()) $('rt-skin-info').textContent = 'game mesh changed: skin again';
       info.textContent = `${data.hdr.mcount} vertices, ${data.hdr.qcount} quads at ${data.hdr.spacing_cm.toFixed(1)} cm · server ${data.hdr.stats.build_ms.toFixed(0)} ms, total ${(performance.now() - t0).toFixed(0)} ms`;
     }
   } catch (e) {
@@ -220,11 +321,28 @@ export const Retopo = {
     $('rt-view').onchange = applyView;
     $('rt-flat').onchange = applyFlat;
     // the cloth view got positions (live sim / recording / arranged start): pose the game mesh with them
-    document.addEventListener('tailor:clothpos', (e) => { if (R.group && R.group.visible) poseSoon(e.detail.pos); });
+    document.addEventListener('tailor:clothpos', (e) => {
+      R.recFrame = e.detail.recFrame ?? -1;
+      if (R.group && R.group.visible) poseSoon(e.detail.pos, R.recFrame);
+    });
+    $('rt-skin').onclick = requestSkin;
+    document.addEventListener('tailor:skin', (e) => onSkin(e.detail));
+    $('rt-lo').oninput = updateWeights;
+    $('rt-hi').oninput = updateWeights;
+    $('rt-motion').onchange = repose;
+    $('rt-wcol').onchange = recolor;
+    $('rt-play').onclick = () => { $('play').click(); syncPlay(); };
+    $('rt-frame').oninput = () => { $('frame').value = $('rt-frame').value; $('frame').dispatchEvent(new Event('input')); syncPlay(); };
+    document.addEventListener('tailor:animframe', syncPlay);
+    document.addEventListener('tailor:recorded', () => {
+      // a new recording / reset: the skin measured the old one
+      if (R.skin) { R.skin = null; R.w = null; updateWeights(); $('rt-skin-info').textContent = 'recording changed: skin again'; }
+      setTimeout(syncPlay, 0);
+    });
     document.addEventListener('tailor:tab', (e) => {
       R.active = e.detail.tab === 'retopo';
       if (R.active && quadTopology() && (R.stale || !R.data)) schedule(0);
-      applyView(); applyFlat();
+      applyView(); applyFlat(); syncPlay();
     });
   },
   /** A new arranged garment mesh was built (or null): rebuild the retopo for it. */
