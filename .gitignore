@@ -1,6 +1,17 @@
-target/
-build/
+# build outputs (root only: web/vendor/three/build/ is vendored source)
+/target/
+/build/
+/dist/
 .venv/
 __pycache__/
 *.pyd
 *.pyc
+
+# local dev output
+/debug/
+
+# screenshots / scratch files dropped at the repo root
+/*.png
+/*.jpg
+/*.jpeg
+/*.html

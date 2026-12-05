@@ -3,6 +3,7 @@ The server session's recording frames are replaced by the file's (same job / gar
 frame slider is moved so the page fetches the body pose + cloth frame.
 Usage: .venv/Scripts/python.exe scripts/show.py <tag> <frame>[,<frame>...] [cam=px,py,pz,tx,ty,tz] [name=prefix]"""
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -13,6 +14,7 @@ frames = [int(f) for f in sys.argv[2].split(",")]
 opts = dict(a.split("=", 1) for a in sys.argv[3:])
 cam = opts.get("cam", "")
 name = opts.get("name", tag)
+rec_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "debug", f"rec_{tag}.npy"))
 
 
 def post(path, body):
@@ -26,7 +28,7 @@ def get(path):
 
 code = f"""
 import numpy as np
-F = np.load(r'D:/Dev/tailor-rs/debug/rec_{tag}.npy')
+F = np.load({rec_path!r})
 n = w.sim.n_particles
 assert F.shape[1] == n, (F.shape, n)
 if w.rec is None:
