@@ -1,0 +1,52 @@
+/* Tailor RS — app-specific styles. Loaded after theme.css (the shared look, see its header). */
+:root, html[data-theme=light] {
+  --pat-bg:#FBFBF8;
+  --grid1:#E2E1D9;
+  --grid5:#C4C3BA;
+  --hud:#111111;
+  --title-filter:brightness(.55) saturate(1.4);
+}
+html[data-theme=dark] {
+  --pat-bg:#191B20;
+  --grid1:#24272F;
+  --grid5:#363A44;
+  --hud:#E6E8EC;
+  --title-filter:none;
+}
+
+/* ---------- window sizes ---------- */
+#win-view { flex:1 1 40%; }
+#win-pat { flex:1 1 38%; }
+
+/* ---------- 2D pattern ---------- */
+#pat { flex:1; min-height:0; display:flex; flex-direction:column; background:var(--pat-bg); }
+#pat-bar { display:flex; align-items:center; gap:12px; padding:6px 10px; border-bottom:1px solid var(--line); background:var(--surface-2); font-size:12px; flex:0 0 auto; }
+#pat-bar label { display:inline-flex; align-items:center; gap:3px; color:var(--mut); }
+#pat-box { flex:1; position:relative; min-height:0; overflow:hidden; }
+.pat-svg { position:absolute; inset:0; width:100%; height:100%; cursor:grab; touch-action:none; user-select:none; }
+.pat-svg:active { cursor:grabbing; }
+.pat-g1 { stroke:var(--grid1); } .pat-g5 { stroke:var(--grid5); }
+.pat-hud line { stroke:var(--hud); } .pat-hud text { fill:var(--hud); font-family:'JetBrains Mono', Consolas, monospace; }
+.pat-title { font:700 5px 'Space Grotesk', system-ui, sans-serif; filter:var(--title-filter); }
+.pat-name { fill:var(--fg); opacity:.5; font:3.6px 'Space Grotesk', system-ui, sans-serif; pointer-events:none; }
+.pat-lbl { font-family:'Space Grotesk', system-ui, sans-serif; }
+.pat-edge { fill:var(--mut); font-size:2.6px; pointer-events:none; }
+.pat-seamno { font-size:3px; font-weight:700; cursor:pointer; }
+.pat-seam.hl { stroke-width:7; opacity:1; }
+.pat-seamno.hl { font-size:4.6px; fill:var(--fg); }
+.pat-tip {
+  position:absolute; pointer-events:none; background:var(--tip-bg); color:var(--fg); border:1.5px solid var(--ink); border-radius:6px;
+  box-shadow:var(--sh-sm); padding:5px 8px; font-size:12px; line-height:1.45; z-index:5; white-space:nowrap;
+}
+
+
+/* ---------- side panel: legend, measurements table ---------- */
+#legend { display:none; flex-wrap:wrap; gap:3px 10px; margin:2px 0 8px; font-size:11px; }
+#legend span { display:inline-flex; align-items:center; gap:4px; }
+#legend i { width:10px; height:10px; border-radius:2px; display:inline-block; border:1px solid var(--ink); }
+#meastable { font-size:12px; margin:4px 0 10px; }
+#meastable table { border-collapse:collapse; width:100%; font-family:'JetBrains Mono', Consolas, monospace; font-size:11px; }
+#meastable td, #meastable th { padding:1px 4px; text-align:right; border-bottom:1px solid var(--line); }
+#meastable td:first-child, #meastable th:first-child { text-align:left; }
+#meastable th { color:var(--mut); font-weight:500; }
+#meastable i { width:8px; height:8px; border-radius:50%; display:inline-block; margin-right:5px; }

@@ -1,3 +1,4 @@
+import { Debug } from '/debug.js';      // first: captures the console of the other modules too
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
@@ -7,12 +8,10 @@ import { Retopo } from '/retopo.js';
 
 const $ = (id) => document.getElementById(id);
 
-// ---------- checklist ----------
+// ---------- milestone checks (CHECKS.md): kept in window.tailorChecks, read them in the browser console ----------
 function check(id, state, text) {
-  const el = $('chk-' + id);
-  el.className = 'chk ' + (state === true ? 'ok' : state === false ? 'bad' : '');
-  el.querySelector('.ico').textContent = state === true ? '✓' : state === false ? '✗' : '?';
-  if (text) el.querySelector('.txt').textContent = text;
+  const all = (window.tailorChecks ||= {});
+  all[id] = { ok: state, text: text || all[id]?.text || '' };
 }
 
 // ---------- three.js scene ----------
@@ -39,8 +38,39 @@ scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x3a3326, 0.9));
 const sun = new THREE.DirectionalLight(0xffffff, 1.6);
 sun.position.set(2, 4, 3);
 scene.add(sun);
-const grid = new THREE.GridHelper(6, 24, 0x555b66, 0x333841);
-scene.add(grid);
+let grid = null;
+// light / dark UI theme (html[data-theme], see theme.css): the 3D backdrop and floor grid follow it
+const THEME3D = {
+  light: { bg: 0xe6e6e0, g1: 0x9a998f, g2: 0xc9c8bf },
+  dark: { bg: 0x24272e, g1: 0x555b66, g2: 0x333841 },
+};
+function applyTheme(name) {
+  const t = THEME3D[name] ? name : 'light';
+  document.documentElement.dataset.theme = t;
+  localStorage.setItem('tailor-theme', t);
+  scene.background = new THREE.Color(THEME3D[t].bg);
+  const vis = grid ? grid.visible : true;
+  if (grid) { scene.remove(grid); grid.geometry.dispose(); grid.material.dispose(); }
+  grid = new THREE.GridHelper(6, 24, THEME3D[t].g1, THEME3D[t].g2);
+  grid.visible = vis;
+  scene.add(grid);
+  const btn = document.getElementById('theme-btn');
+  if (btn) btn.textContent = t === 'light' ? '◐ dark' : '◑ light';
+}
+applyTheme(document.documentElement.dataset.theme);
+const themeBtn = document.getElementById('theme-btn');
+if (themeBtn) themeBtn.onclick = () =>
+  applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
+{
+  const clock = document.getElementById('clock');
+  const tick = () => {
+    if (!clock) return;
+    const d = new Date(), p = (n) => String(n).padStart(2, '0');
+    clock.textContent = `${p(d.getMonth() + 1)}/${p(d.getDate())}/${String(d.getFullYear()).slice(2)} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+  tick();
+  setInterval(tick, 10000);
+}
 
 function resize() {
   const w = view.clientWidth, h = view.clientHeight;
@@ -96,6 +126,8 @@ for (const b of document.querySelectorAll('#tabs button')) {
   b.onclick = () => {
     for (const x of document.querySelectorAll('#tabs button')) x.classList.toggle('on', x === b);
     for (const t of document.querySelectorAll('.tab')) t.hidden = t.id !== 'tab-' + b.dataset.tab;
+    const st = document.getElementById('side-title');
+    if (st) st.textContent = b.dataset.tab;
     document.dispatchEvent(new CustomEvent('tailor:tab', { detail: { tab: b.dataset.tab } }));
   };
 }
@@ -119,6 +151,7 @@ async function loadInfo() {
     if (!info.jobs.length) $('bodyinfo').textContent = 'no jobs found';
   } catch (e) {
     check('server', false, 'server up: ' + e);
+    $('bodyinfo').textContent = 'server not reachable (reload the page once it is up)';
     check('rs', false);
   }
   try {
@@ -738,22 +771,20 @@ const GarmentView = {
 };
 Garments.onMesh = (m) => { showGarmentMesh(m); Sim.onMesh(m); Retopo.onMesh(m); };
 Sim.init({ view: GarmentView, request: () => Garments.request() });
-// root motion (display): body, cloth and camera move by `o`; retopo.js moves its own group
-const rootOff = new THREE.Vector3();
-function setRootOffset(o) {
-  const d = new THREE.Vector3(o[0], o[1], o[2]).sub(rootOff);
-  if (S.bodyMesh) S.bodyMesh.position.set(o[0], o[1], o[2]);
-  if (d.lengthSq() === 0) return;
-  rootOff.add(d);
-  garmentGroup.position.copy(rootOff);
-  camera.position.add(d); controls.target.add(d);
-}
+// retopo.js: the live game cloth stopped, the high-res cloth is back on its drape: body back to the A-pose it is draped on
+document.addEventListener('tailor:restpose', () => { A.playing = false; $('play').textContent = 'Play'; restoreRest(); });
 Retopo.init({
   THREE, scene, request: () => Garments.request(), patternView: () => Garments.patternView(),
-  setRootOffset, recording: () => A.rec, job: () => S.job,
   cloth: () => ({ mesh: garmentMesh, wire: garmentWire, group: garmentGroup }),
   // normals follow the shown cloth: the retopo mesh sits 4 mm outside it
   positions: () => (garmentMesh ? garmentMesh.geometry.attributes.position.array : null),
+  bodyMesh: () => S.bodyMesh,                       // the skin's hide mask removes its triangles under the clothes
+});
+// debug bridge (python/tailor_app/debug.py): what the server-side dev tools can reach as `T` in /api/debug/eval
+Debug.init({
+  THREE, scene, camera, renderer, controls, $, S, A, Sim, Retopo, Garments, GarmentView,
+  sim: Sim.state, retopo: Retopo.state,
+  get garmentMesh() { return garmentMesh; }, get garmentData() { return garmentData; },
 });
 
 // ---------- Rust stream test ----------

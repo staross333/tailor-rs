@@ -34,9 +34,9 @@ export class PatternView {
     this.svg = el('svg', { class: 'pat-svg' }, container);
     const defs = el('defs', {}, this.svg);
     const g1 = el('pattern', { id: 'grid10', width: 10, height: 10, patternUnits: 'userSpaceOnUse' }, defs);
-    el('path', { d: 'M10 0H0V10', fill: 'none', stroke: '#2a2e37', 'stroke-width': 0.08 }, g1);
+    el('path', { d: 'M10 0H0V10', class: 'pat-g1', fill: 'none', stroke: '#2a2e37', 'stroke-width': 0.08 }, g1);
     const g5 = el('pattern', { id: 'grid50', width: 50, height: 50, patternUnits: 'userSpaceOnUse' }, defs);
-    el('path', { d: 'M50 0H0V50', fill: 'none', stroke: '#3a3f4a', 'stroke-width': 0.18 }, g5);
+    el('path', { d: 'M50 0H0V50', class: 'pat-g5', fill: 'none', stroke: '#3a3f4a', 'stroke-width': 0.18 }, g5);
     this.world = el('g', { id: 'pat-world' }, this.svg);
     this.gridG = el('g', {}, this.world);
     el('rect', { x: -400, y: -400, width: 1600, height: 1600, fill: 'url(#grid10)' }, this.gridG);

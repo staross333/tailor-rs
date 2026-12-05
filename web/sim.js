@@ -5,14 +5,13 @@ const $ = (id) => document.getElementById(id);
 const S = {
   view: null, request: null, ws: null, ready: false, running: false, wantStart: false,
   lastFrame: 0, stats: null, strainOn: false, strain: null, recvT0: 0, recvN: 0, fps: 0, auto: true,
+  game: false,                    // the live game cloth (Retopo tab) drives the stream
 };
 
+// milestone checks (CHECKS.md): kept in window.tailorChecks, read them in the browser console
 function chk(id, state, text) {
-  const e = $('chk-' + id);
-  if (!e) return;
-  e.className = 'chk ' + (state === true ? 'ok' : state === false ? 'bad' : '');
-  e.querySelector('.ico').textContent = state === true ? '✓' : state === false ? '✗' : '?';
-  if (text) e.querySelector('.txt').textContent = text;
+  const all = (window.tailorChecks ||= {});
+  all[id] = { ok: state, text: text || all[id]?.text || '' };
 }
 
 function send(o) { if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(o)); }
@@ -63,13 +62,13 @@ function onRec(m) {
 // app.js shows clip frame f of the body: show the recorded cloth of that frame
 document.addEventListener('tailor:animframe', (e) => {
   const d = e.detail;
-  if (R.done && !R.active && d.clip === R.clip && d.inPlace === R.inPlace && d.f < R.frames) send({ cmd: 'rec_frame', f: d.f });
+  if (!S.game && R.done && !R.active && d.clip === R.clip && d.inPlace === R.inPlace && d.f < R.frames) send({ cmd: 'rec_frame', f: d.f });
 });
 
 function livePrefs() {
   return {
     bend_scale: +$('sim-bend').value, friction_scale: +$('sim-fric').value, gravity_scale: +$('sim-grav').value,
-    slow_motion: +$('sim-slow').value, self_collision: $('sim-self').checked,
+    slow_motion: +$('sim-slow').value, self_collision: $('sim-self').checked, gpu: $('sim-gpu').checked,
     substeps: $('sim-auto').checked ? 0 : +$('sim-sub').value,
   };
 }
@@ -89,7 +88,11 @@ function open(start) {
   ws.binaryType = 'arraybuffer';
   S.ws = ws;
   ws.onopen = go;
-  ws.onclose = () => { if (S.ws === ws) { S.ws = null; S.ready = false; S.running = false; setInfo('disconnected'); buttons(); } };
+  ws.onclose = () => {
+    if (S.ws !== ws) return;
+    S.ws = null; S.ready = false; S.running = false; setInfo('disconnected'); buttons();
+    if (S.game) { S.game = false; document.dispatchEvent(new CustomEvent('tailor:game', { detail: { state: 'stopped' } })); }
+  };
   ws.onmessage = onMessage;
 }
 
@@ -98,6 +101,13 @@ function onMessage(ev) {
     const dv = new DataView(ev.data);
     const frame = dv.getUint32(0, true), n = dv.getUint32(4, true);
     const pos = new Float32Array(ev.data, 8, n * 3);
+    if (frame >= 0x40000000 && frame < 0x80000000) {
+      // live game cloth (retopo.js): game mesh positions of clip frame f; the body is posed to that frame
+      const f = frame - 0x40000000;
+      document.dispatchEvent(new CustomEvent('tailor:showframe', { detail: { f } }));
+      document.dispatchEvent(new CustomEvent('tailor:gameframe', { detail: { pos, f } }));
+      return;
+    }
     S.lastFrame = frame;
     // high bit set = recorded clip frame (playback), else a live / recording-in-progress simulation frame
     S.view.setPositions(pos, frame >= 0x80000000 ? frame - 0x80000000 : -1);
@@ -131,11 +141,12 @@ function onMessage(ev) {
     $('rec-dev').disabled = false;
   } else if (m.type === 'skin') {
     document.dispatchEvent(new CustomEvent('tailor:skin', { detail: m }));
-  } else if (m.type === 'game_sim') {
-    document.dispatchEvent(new CustomEvent('tailor:gamesim', { detail: m }));
+  } else if (m.type === 'game') {
+    if (m.state === 'start') S.game = true; else if (m.state === 'stopped') S.game = false;
+    document.dispatchEvent(new CustomEvent('tailor:game', { detail: m }));
   } else if (m.type === 'error') {
     if (m.message.startsWith('skin:')) document.dispatchEvent(new CustomEvent('tailor:skin', { detail: { error: m.message } }));
-    if (m.message.startsWith('game_sim:')) document.dispatchEvent(new CustomEvent('tailor:gamesim', { detail: { error: m.message } }));
+    if (m.message.startsWith('game_')) document.dispatchEvent(new CustomEvent('tailor:game', { detail: { error: m.message } }));
     setInfo('error: ' + m.message);
     S.running = false;
     buttons();
@@ -153,7 +164,7 @@ function showStats() {
   if (!s) return;
   if ($('sim-auto').checked) { $('sim-sub').value = s.substeps; $('sim-subval').textContent = s.substeps + ' (auto)'; }
   const ms = s.ms_avg;
-  setInfo(`frame ${s.frame} · ${s.phase}${S.running ? '' : ' (paused)'} · ${s.ms_frame.toFixed(1)} ms/frame (avg ${ms.toFixed(1)}) · ` +
+  setInfo(`frame ${s.frame} · ${s.phase}${S.running ? '' : ' (paused)'} · ${(s.backend || 'cpu').toUpperCase()} ${s.ms_frame.toFixed(1)} ms/frame (avg ${ms.toFixed(1)}) · ` +
     `${s.particles.toLocaleString()} particles · streamed ${S.fps.toFixed(0)} fps`);
   $('sim-stats').textContent = `strain avg ${(s.avg_strain * 100).toFixed(2)}% · p95 ${(s.p95_strain * 100).toFixed(1)}% · max ${(s.max_strain * 100).toFixed(0)}% · ` +
     `seam gap ${s.max_seam_gap_cm.toFixed(2)} cm · penetration ${s.penetration} (${(s.penetration_frac * 100).toFixed(2)}%) · ` +
@@ -184,6 +195,7 @@ async function checkUnity() {
 }
 
 export const Sim = {
+  state: S,                       // for the debug bridge (debug.js)
   init({ view, request }) {
     S.view = view; S.request = request;
     $('sim-start').onclick = () => { if (S.ready && !S.running) { send({ cmd: 'start' }); S.running = true; buttons(); } else open(true); };
@@ -199,6 +211,7 @@ export const Sim = {
     $('sim-sub').oninput = () => { $('sim-auto').checked = false; $('sim-subval').textContent = $('sim-sub').value; send({ cmd: 'params', params: { substeps: +$('sim-sub').value } }); };
     $('sim-auto').onchange = () => { send({ cmd: 'params', params: { substeps: $('sim-auto').checked ? 0 : +$('sim-sub').value } }); };
     $('sim-self').onchange = () => send({ cmd: 'params', params: { self_collision: $('sim-self').checked } });
+    $('sim-gpu').onchange = () => send({ cmd: 'params', params: { gpu: $('sim-gpu').checked } });
     $('sim-strain').onchange = () => { S.strainOn = $('sim-strain').checked; if (!S.strainOn) S.view.setStrain(null); };
     $('rec-start').onclick = () => {
       send({ cmd: 'pause' }); S.running = false;
@@ -207,7 +220,11 @@ export const Sim = {
     $('rec-stop').onclick = () => send({ cmd: 'rec_stop' });
     // other tabs talk to the simulation worker through events (retopo.js: skin)
     document.addEventListener('tailor:simcmd', (e) => {
-      if (!S.ready) { document.dispatchEvent(new CustomEvent('tailor:skin', { detail: { error: 'no simulation: drape first (Tailor tab)' } })); return; }
+      if (!S.ready) {
+        const ev = String(e.detail.cmd).startsWith('game_') ? 'tailor:game' : 'tailor:skin';
+        if (e.detail.cmd !== 'game_stop') document.dispatchEvent(new CustomEvent(ev, { detail: { error: 'no simulation: drape first (Tailor tab)' } }));
+        return;
+      }
       send(e.detail);
     });
     $('rec-reset').onclick =() => { send({ cmd: 'pause' }); S.running = false; send({ cmd: 'rec_reset' }); buttons(); };

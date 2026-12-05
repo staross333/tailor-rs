@@ -2,62 +2,126 @@
 // layout coloured by patch. The server (POST /api/retopo) sends the quad mesh in pattern space plus the locator (3 simulation
 // vertices + barycentrics per game vertex); every time the cloth view gets positions (`tailor:clothpos`, dispatched by
 // app.js: live simulation, recorded playback, the arranged start) the game mesh is posed here, lifted OFFSET along its normals.
+// Export prep: skin the game mesh (needs a cloth recording, Animate tab), then play the game cloth live: the server steps the
+// solver on the game mesh in real time over a looping clip and streams its positions (`tailor:gameframe`).
 const $ = (id) => document.getElementById(id);
 const OFFSET = 0.004; // m, along the vertex normals (the wire / patch mesh sits above the cloth)
 
 const R = {
-  ctx: null, data: null, req: null, busy: false, again: false, timer: 0, seq: 0, cloth: null, active: false, stale: false,
-  mesh: null, wire: null, group: null, P: null, N: null, Q: null, meshPos: null, raf: 0, lastPos: null,
-  skin: null, w: null, recFrame: -1, patchCol: null,   // export prep: skinned game mesh + per-vertex sim weight
-  game: null,                                         // game cloth result {hdr, pos (F*M*3), key}
+  ctx: null, data: null, req: null, busy: false, again: false, timer: 0, seq: 0, active: false, stale: false,
+  mesh: null, wire: null, group: null, P: null, N: null, Q: null, meshPos: null, raf: 0, lastPos: null, patchCol: null,
+  skin: null, w: null,                                 // export prep: skinned game mesh + per-vertex sim weight
+  live: false, starting: false, gamePos: null,         // live game cloth: running on the server / latest game mesh positions
 };
 
-const gameKey = () => `${$('rt-lo').value}/${$('rt-hi').value}/${$('rt-maxd').value}`;
+const simcmd = (detail) => document.dispatchEvent(new CustomEvent('tailor:simcmd', { detail }));
+const weights = () => ({ lo_cm: +$('rt-lo').value, hi_cm: +$('rt-hi').value, max_dist_cm: +$('rt-maxd').value });
 
-function gameInfo() {
-  const g = R.game;
-  $('rt-gsim').disabled = !skinOk();
-  if (!g) return;
-  const h = g.hdr;
-  $('rt-gsim-info').textContent = (g.key !== gameKey() ? '(sliders changed: simulate again) ' : '') +
-    `${h.dynamic}/${h.particles} simulated vertices, ${h.frames} frames in ${(h.ms / 1000).toFixed(1)} s · ` +
-    `strain avg ${(h.avg_strain * 100).toFixed(1)}%, inside body ${(h.penetration_frac * 100).toFixed(1)}%`;
+// ---- live game cloth
+function gameButtons() {
+  $('rt-gsim').disabled = !skinOk() || !$('rt-clip').value || R.starting;
+  $('rt-gsim').textContent = R.live ? '↻ Restart' : '▶ Play game cloth';
+  $('rt-gstop').disabled = !R.live && !R.starting;
 }
 
-function requestGame() {
+function startGame() {
   if (!skinOk()) return;
-  $('rt-gsim').disabled = true;
-  $('rt-gsim-info').textContent = 'simulating...';
-  R.pendingKey = gameKey();
-  document.dispatchEvent(new CustomEvent('tailor:simcmd', { detail: {
-    cmd: 'game_sim', lo_cm: +$('rt-lo').value, hi_cm: +$('rt-hi').value, max_dist_cm: +$('rt-maxd').value } }));
+  const clip = $('rt-clip').value, inPlace = $('rt-inplace').checked;
+  if (!clip) { $('rt-gsim-info').textContent = 'pick a clip'; return; }
+  // the Animate tab's clip is the body shown: the game frames pose it
+  if ($('clip').value !== clip || $('inplace').checked !== inPlace) {
+    $('clip').value = clip; $('inplace').checked = inPlace;
+    $('clip').dispatchEvent(new Event('change'));
+  }
+  R.starting = true;
+  $('rt-gsim-info').textContent = 'starting (skinning the clip, first body field)...';
+  gameButtons();
+  simcmd({ cmd: 'game_start', clip, in_place: inPlace, ...weights() });
+  // the server answers within a second or two: no answer = it does not know the command (older than the page)
+  clearTimeout(R.startTimer);
+  R.startTimer = setTimeout(() => {
+    if (!R.starting) return;
+    R.starting = false;
+    $('rt-gsim-info').textContent = 'no answer from the server: restart it (run_app.bat) if it is older than the page';
+    gameButtons();
+  }, 15000);
 }
 
-async function onGame(m) {
-  if (m.error) { $('rt-gsim-info').textContent = m.error; $('rt-gsim').disabled = !skinOk(); return; }
-  if (m.state === 'progress') { $('rt-gsim-info').textContent = `simulating frame ${m.frame} / ${m.frames}...`; return; }
-  try {
-    const r = await fetch('/api/skin/' + m.token);
-    if (!r.ok) throw new Error(r.status + ' ' + (await r.text()));
-    const buf = await r.arrayBuffer();
-    const hlen = new DataView(buf).getUint32(0, true);
-    const hdr = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hlen)));
-    R.game = { hdr, pos: new Float32Array(buf, 4 + hlen, hdr.frames * hdr.mcount * 3), key: R.pendingKey };
-    $('rt-motion').value = 'game';
-    gameInfo();
-    if (!$('frame').disabled) $('frame').dispatchEvent(new Event('input'));
-  } catch (e) { $('rt-gsim-info').textContent = 'game cloth error: ' + e; }
-  $('rt-gsim').disabled = !skinOk();
+function stopGame() {
+  if (!R.live && !R.starting) return;
+  simcmd({ cmd: 'game_stop' });
+  // do not wait for the server to get the buttons back
+  clearTimeout(R.startTimer);
+  R.live = R.starting = false;
+  R.gamePos = null;
+  $('rt-gsim-info').textContent = 'stopped';
+  applyView();
+  gameButtons();
 }
 
+function onGame(m) {
+  if (m.error) {
+    R.live = R.starting = false;
+    $('rt-gsim-info').textContent = m.error;
+  } else if (m.state === 'start') {
+    R.live = true; R.starting = false;
+    $('rt-gsim-info').textContent = `${m.clip}${m.in_place ? ' (in place)' : ''}: ${m.dynamic}/${m.particles} vertices simulated, ` +
+      `${m.frames} clip frames · setup ${m.setup_ms.toFixed(0)} ms`;
+  } else if (m.state === 'stats') {
+    if (!R.live) return;
+    const bake = m.baked < m.frames ? ` · first loop: body fields ${m.baked}/${m.frames} (${m.bake_ms.toFixed(0)} ms each)` : '';
+    $('rt-gsim-info').textContent = `${m.fps.toFixed(0)} / ${m.clip_fps} fps · ${m.backend.toUpperCase()} ${m.ms_frame.toFixed(1)} ms per sim frame ` +
+      `(${m.substeps} substeps) · ${m.dynamic}/${m.particles} simulated · strain avg ${(m.avg_strain * 100).toFixed(1)}%, ` +
+      `inside body ${(m.penetration_frac * 100).toFixed(1)}%${bake}`;
+  } else if (m.state === 'stopped') {
+    const was = R.live;
+    R.live = R.starting = false;
+    R.gamePos = null;
+    if (was) $('rt-gsim-info').textContent = 'stopped';
+    document.dispatchEvent(new CustomEvent('tailor:restpose'));
+  }
+  applyView();
+  gameButtons();
+}
+
+function onGameFrame(d) {
+  if (!R.live) return;
+  R.gamePos = d.pos;
+  if (!R.raf) R.raf = requestAnimationFrame(flush);
+}
+
+// ---- skinning: ask the sim worker (it has the recording), then fetch the result
 function parseSkin(buf) {
   const hlen = new DataView(buf).getUint32(0, true);
   const hdr = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hlen)));
   let off = 4 + hlen;
   const take = (Type, n) => { const a = new Type(buf, off, n); off += n * 4; return a; };
   const M = hdr.mcount, F = hdr.frames, K = hdr.influences;
-  return { hdr, M, F, dev: take(Float32Array, M), devMean: take(Float32Array, M), jidx: take(Uint32Array, M * K),
+  const s = { hdr, M, F, dev: take(Float32Array, M), devMean: take(Float32Array, M), jidx: take(Uint32Array, M * K),
     jw: take(Float32Array, M * K), bind: take(Float32Array, M * 3), skinned: take(Float32Array, F * M * 3) };
+  s.hide = new Uint8Array(buf, off, hdr.body_vcount || 0);   // 1 = body vertex hidden under the clothes
+  return s;
+}
+
+/** Body triangles under the clothes (all 3 vertices in the skin's hide mask) removed while the game mesh is shown and
+ *  "hide the body" is ticked; the full index is restored otherwise. */
+function applyBodyMask(on) {
+  const body = R.ctx.bodyMesh && R.ctx.bodyMesh();
+  if (!body) return;
+  const g = body.geometry, h = R.skin && R.skin.hide;
+  if (!g.userData.fullIndex) g.userData.fullIndex = g.index;
+  const full = g.userData.fullIndex;
+  const ok = on && h && h.length === g.attributes.position.count;
+  const want = ok ? h : null;
+  if (g.userData.maskOf === want) return;
+  g.userData.maskOf = want;
+  if (!want) { g.setIndex(full); $('rt-hideinfo').textContent = ''; return; }
+  const src = full.array, keep = [];
+  for (let t = 0; t < src.length; t += 3) {
+    if (!(h[src[t]] && h[src[t + 1]] && h[src[t + 2]])) keep.push(src[t], src[t + 1], src[t + 2]);
+  }
+  g.setIndex(new R.ctx.THREE.BufferAttribute(new Uint32Array(keep), 1));
+  $('rt-hideinfo').textContent = ` ${((1 - keep.length / src.length) * 100).toFixed(0)}% of the body triangles hidden`;
 }
 
 /** The skin belongs to the shown game mesh (same vertex count and size)? */
@@ -65,10 +129,37 @@ function skinOk() {
   return !!(R.skin && R.data && R.skin.M === R.data.hdr.mcount && Math.abs(R.skin.hdr.retopo_spacing - R.data.hdr.spacing_cm) < 1e-3);
 }
 
+function requestSkin() {
+  if (!quadTopology() || !R.data) { $('rt-skin-info').textContent = 'build the quad game mesh first'; return; }
+  $('rt-skin-info').textContent = 'skinning...';
+  $('rt-skin').disabled = true;
+  simcmd({ cmd: 'skin', retopo_spacing: R.data.hdr.spacing_cm });
+}
+
+async function onSkin(m) {
+  $('rt-skin').disabled = false;
+  if (m.error) { $('rt-skin-info').textContent = m.error; return; }
+  try {
+    const r = await fetch('/api/skin/' + m.token);
+    if (!r.ok) throw new Error(r.status + ' ' + (await r.text()));
+    R.skin = parseSkin(await r.arrayBuffer());
+    const h = R.skin.hdr;
+    $('rt-skin-info').textContent = `measured on ${h.clip}${h.in_place ? ' (in place)' : ''}: ${h.mcount} vertices x ${h.frames} frames, ` +
+      `${h.influences} bones max · ${h.ms.toFixed(0)} ms`;
+    if (!$('rt-clip').value) { $('rt-clip').value = h.clip; $('rt-inplace').checked = h.in_place; }
+    $('rt-gsim-info').textContent = 'skinned: play the game cloth';
+    updateWeights();
+    applyView();                                        // the body under the clothes (hide mask)
+  } catch (e) { $('rt-skin-info').textContent = 'skin error: ' + e; }
+  gameButtons();
+}
+
 /** sim weight per game vertex = smoothstep(lo, hi, deviation) */
 function updateWeights() {
   $('rt-loval').textContent = (+$('rt-lo').value).toFixed(1) + ' cm';
   $('rt-hival').textContent = (+$('rt-hi').value).toFixed(1) + ' cm';
+  $('rt-maxdval').textContent = $('rt-maxd').value + ' cm';
+  if (R.live) simcmd({ cmd: 'game_params', ...weights() });
   if (!R.skin) { R.w = null; $('rt-wstats').textContent = ''; recolor(); return; }
   const lo = +$('rt-lo').value / 100, hi = Math.max(+$('rt-hi').value / 100, lo + 1e-3), d = R.skin.dev, M = R.skin.M;
   R.w = new Float32Array(M);
@@ -83,7 +174,6 @@ function updateWeights() {
   $('rt-wstats').textContent = `game vertices: ${pc(n0)} skinned only, ${pc(M - n0 - n1)} blended, ${pc(n1)} fully simulated ` +
     `(sim distance median ${R.skin.hdr.p50_cm.toFixed(1)} cm, max ${R.skin.hdr.max_cm.toFixed(1)} cm)`;
   recolor();
-  repose();
 }
 
 function recolor() {
@@ -97,11 +187,6 @@ function recolor() {
     }
   } else ca.array.set(R.patchCol);
   ca.needsUpdate = true;
-}
-
-function repose() {
-  const p = R.ctx && R.ctx.positions();
-  if (p) poseSoon(p, R.recFrame);
 }
 
 function hsv(h, s, v) {
@@ -167,23 +252,18 @@ function buildObjects() {
   scene.add(R.group);
 }
 
-/** Retopo vertex positions from the simulation positions `pos` (N x 3). */
-function pose(pos, recFrame) {
+/** Game vertex positions P from the simulation positions `pos` (N x 3) through the locator. */
+function locate(pos) {
   const d = R.data, M = d.hdr.mcount, P = R.P, idx = d.locIdx, bw = d.locBary;
   for (let m = 0; m < M; m++) {
     const a = 3 * idx[3 * m], b = 3 * idx[3 * m + 1], c = 3 * idx[3 * m + 2], w0 = bw[3 * m], w1 = bw[3 * m + 1], w2 = bw[3 * m + 2];
     for (let k = 0; k < 3; k++) P[3 * m + k] = w0 * pos[a + k] + w1 * pos[b + k] + w2 * pos[c + k];
   }
-  // recorded clip frame: the game cloth simulation, or the plain skinning, instead of the high-res cloth
-  const mo = $('rt-motion').value;
-  if (skinOk() && recFrame >= 0 && recFrame < R.skin.F) {
-    if (mo === 'skin') P.set(R.skin.skinned.subarray(recFrame * M * 3, (recFrame + 1) * M * 3));
-    else if (mo === 'game' && R.game && R.game.hdr.mcount === M && recFrame < R.game.hdr.frames) {
-      P.set(R.game.pos.subarray(recFrame * M * 3, (recFrame + 1) * M * 3));
-    }
-  }
-  // smooth vertex normals (area weighted) -> lift
-  const N = R.N, Q = R.Q, tris = d.tris, T = d.hdr.tcount;
+}
+
+/** P -> smooth vertex normals (area weighted) -> lifted positions of the patch mesh and the wireframe. */
+function finish() {
+  const d = R.data, M = d.hdr.mcount, P = R.P, N = R.N, Q = R.Q, tris = d.tris, T = d.hdr.tcount;
   N.fill(0);
   for (let t = 0; t < T; t++) {
     const a = 3 * tris[3 * t], b = 3 * tris[3 * t + 1], c = 3 * tris[3 * t + 2];
@@ -205,13 +285,20 @@ function pose(pos, recFrame) {
 
 function flush() {
   R.raf = 0;
-  if (!R.data || !R.group || !R.lastPos || !R.group.visible) return;
-  if (R.lastPos.length / 3 !== R.data.hdr.sim_vertices) return;
-  pose(R.lastPos, R.recFrame);
+  if (!R.data || !R.group || !R.group.visible) return;
+  if (R.live) {
+    // live game cloth: the server sends the game mesh itself
+    if (!R.gamePos || R.gamePos.length !== R.data.hdr.mcount * 3) return;
+    R.P.set(R.gamePos);
+  } else {
+    if (!R.lastPos || R.lastPos.length / 3 !== R.data.hdr.sim_vertices) return;
+    locate(R.lastPos);
+  }
+  finish();
 }
 
-function poseSoon(pos, recFrame = R.recFrame) {
-  R.lastPos = pos; R.recFrame = recFrame;
+function poseSoon(pos) {
+  R.lastPos = pos;
   if (!R.raf) R.raf = requestAnimationFrame(flush);
 }
 
@@ -219,96 +306,37 @@ function poseSoon(pos, recFrame = R.recFrame) {
 function applyView() {
   const m = mode(), quad = quadTopology(), c = R.ctx ? R.ctx.cloth() : null;
   const have = quad && R.data && R.group;
-  if (R.group) R.group.visible = !!have && m !== 'off';
-  if (R.mesh) R.mesh.visible = m === 'patches' || m === 'both';
+  const live = R.live && have;
+  if (R.group) R.group.visible = !!have && (m !== 'off' || live);
+  if (R.mesh) R.mesh.visible = live ? m !== 'wire' : m === 'patches' || m === 'both';
   if (R.wire) R.wire.visible = m === 'wire' || m === 'both';
   if (c && c.mesh) {
-    if (quad) c.mesh.visible = !(have && (m === 'patches' || m === 'both'));
+    if (live) c.mesh.visible = false;                 // the game cloth replaces the high-res cloth (which stays on its drape)
+    else if (quad) c.mesh.visible = !(have && (m === 'patches' || m === 'both'));
     else c.mesh.visible = true;
     if (c.wire) {
-      if (!quad && m !== 'off') c.wire.visible = m === 'wire' || m === 'both';
+      if (live) c.wire.visible = false;
+      else if (!quad && m !== 'off') c.wire.visible = m === 'wire' || m === 'both';
       else if (m === 'off' || quad) c.wire.visible = $('g3d-wire').checked && !(have && (m === 'patches' || m === 'both'));
     }
   }
-  if (have && R.mesh.visible || have && R.wire.visible) {
-    const p = R.ctx.positions();
-    if (p) poseSoon(p);
+  if (have && (R.mesh.visible || R.wire.visible)) {
+    if (live) { if (!R.raf) R.raf = requestAnimationFrame(flush); }
+    else { const p = R.ctx.positions(); if (p) poseSoon(p); }
   }
+  // the skinned game mesh is the asset: show the body as it would be exported with it (cut under the clothes)
+  applyBodyMask(!!(R.active && have && R.mesh.visible && skinOk() && $('rt-hidebody').checked));
 }
 
-// ---- skinning: ask the sim worker (it has the recording), then fetch the result
-function requestSkin() {
-  if (!quadTopology() || !R.data) { $('rt-skin-info').textContent = 'build the quad game mesh first'; return; }
-  $('rt-skin-info').textContent = 'skinning...';
-  $('rt-skin').disabled = true;
-  document.dispatchEvent(new CustomEvent('tailor:simcmd', { detail: { cmd: 'skin', retopo_spacing: R.data.hdr.spacing_cm } }));
-}
-
-async function onSkin(m) {
-  $('rt-skin').disabled = false;
-  if (m.error) { $('rt-skin-info').textContent = m.error; return; }
-  try {
-    const r = await fetch('/api/skin/' + m.token);
-    if (!r.ok) throw new Error(r.status + ' ' + (await r.text()));
-    R.skin = parseSkin(await r.arrayBuffer());
-    R.game = null; $('rt-gsim-info').textContent = 'skinned: simulate the game cloth';
-    gameInfo();
-    const h = R.skin.hdr;
-    $('rt-skin-info').textContent = `${h.clip}${h.in_place ? ' (in place)' : ''}: ${h.mcount} vertices x ${h.frames} frames, ` +
-      `${h.influences} bones max · ${h.ms.toFixed(0)} ms`;
-    updateWeights();
-    syncPlay();
-    // show the current recorded frame with the skin
-    if (!$('frame').disabled) $('frame').dispatchEvent(new Event('input'));
-  } catch (e) { $('rt-skin-info').textContent = 'skin error: ' + e; }
-}
-
-// ---- root motion (display only): in-place recordings travel along the clip's root path during playback
-const roots = { key: '', offsets: null, busy: false };
-
-async function rootOffsets(clip) {
-  const key = R.ctx.job() + '/' + clip;
-  if (roots.key === key) return roots.offsets;
-  if (roots.busy) return null;
-  roots.busy = true;
-  try {
-    const r = await fetch(`/api/anim/${R.ctx.job()}/${clip}/root`);
-    if (r.ok) { roots.offsets = (await r.json()).offsets; roots.key = key; }
-  } finally { roots.busy = false; }
-  return roots.key === key ? roots.offsets : null;
-}
-
-function setRoot(o) {
-  R.ctx.setRootOffset(o);
-  if (R.group) R.group.position.set(o[0], o[1], o[2]);
-}
-
-async function applyRoot(d) {
-  const rec = R.ctx.recording();
-  const on = R.active && $('rt-root').checked && rec && rec.inPlace && d && d.clip === rec.clip && d.inPlace;
-  if (!on) { setRoot([0, 0, 0]); return; }
-  const off = await rootOffsets(d.clip);
-  if (off && d.f < off.length && $('rt-root').checked && R.active) setRoot(off[d.f]);
-}
-let lastAnim = null;
-
-// playback = the Animate tab's (body + recorded cloth); mirrored here
-function syncClip() {
+// the clips of the Animate tab (its clip is the body shown)
+function syncClips() {
   const src = $('clip'), dst = $('rt-clip');
-  if (dst.options.length !== src.options.length) dst.innerHTML = src.innerHTML;
-  if (document.activeElement !== dst && dst.value !== src.value) dst.value = src.value;
-  $('rt-inplace').checked = $('inplace').checked;
-  $('rt-rec').disabled = $('rec-start').disabled;
-}
-
-function syncPlay() {
-  syncClip();
-  $('rt-play').disabled = $('play').disabled;
-  $('rt-play').textContent = $('play').textContent;
-  $('rt-frame').disabled = $('frame').disabled;
-  $('rt-frame').max = $('frame').max;
-  $('rt-frame').value = $('frame').value;
-  $('rt-framelbl').textContent = $('frame').disabled ? '-' : `${$('frame').value} / ${$('frame').max}`;
+  if (dst.options.length !== src.options.length) {
+    const v = dst.value;
+    dst.innerHTML = src.innerHTML;
+    dst.options[0].textContent = '(pick a clip)';
+    dst.value = v;
+  }
 }
 
 function applyFlat() {
@@ -370,11 +398,13 @@ async function build() {
     if (!r.ok) throw new Error(r.status + ' ' + (await r.text()));
     const data = parse(await r.arrayBuffer());
     if (seq === R.seq && !R.again) {
+      stopGame();                                       // the game cloth ran on the old game mesh
       R.data = data; R.req = base; R.stale = false;
       buildObjects();
       R.ctx.patternView()?.setRetopo(maps2d());
       applyView(); applyFlat(); summary(); recolor();
       if (R.skin && !skinOk()) $('rt-skin-info').textContent = 'game mesh changed: skin again';
+      gameButtons();
       info.textContent = `${data.hdr.mcount} vertices, ${data.hdr.qcount} quads at ${data.hdr.spacing_cm.toFixed(1)} cm · server ${data.hdr.stats.build_ms.toFixed(0)} ms, total ${(performance.now() - t0).toFixed(0)} ms`;
     }
   } catch (e) {
@@ -391,59 +421,47 @@ function schedule(delay) {
 }
 
 export const Retopo = {
+  state: R,                       // for the debug bridge (debug.js)
   init(ctx) {
     R.ctx = ctx;
     $('rt-sp').oninput = () => { $('rt-spval').textContent = (+$('rt-sp').value).toFixed(1) + ' cm'; schedule(300); };
     $('rt-build').onclick = () => schedule(0);
-    $('rt-topo').onchange = () => { applyView(); applyFlat(); if (quadTopology() && !R.data) schedule(0); };
+    $('rt-topo').onchange = () => { if (!quadTopology()) stopGame(); applyView(); applyFlat(); if (quadTopology() && !R.data) schedule(0); };
     $('rt-view').onchange = applyView;
     $('rt-flat').onchange = applyFlat;
     // the cloth view got positions (live sim / recording / arranged start): pose the game mesh with them
     document.addEventListener('tailor:clothpos', (e) => {
-      R.recFrame = e.detail.recFrame ?? -1;
-      // root motion moves with the frame actually shown (the body is posed from the same message)
-      const rec = R.ctx.recording();
-      if (R.recFrame >= 0 && rec) { lastAnim = { clip: rec.clip, inPlace: rec.inPlace, f: R.recFrame }; applyRoot(lastAnim); }
-      if (R.group && R.group.visible) poseSoon(e.detail.pos, R.recFrame);
+      if (!R.live && R.group && R.group.visible) poseSoon(e.detail.pos);
     });
     $('rt-skin').onclick = requestSkin;
     document.addEventListener('tailor:skin', (e) => onSkin(e.detail));
-    $('rt-lo').oninput = () => { updateWeights(); gameInfo(); };
-    $('rt-hi').oninput = () => { updateWeights(); gameInfo(); };
-    $('rt-maxd').oninput = () => { $('rt-maxdval').textContent = $('rt-maxd').value + ' cm'; gameInfo(); };
-    $('rt-gsim').onclick = requestGame;
-    document.addEventListener('tailor:gamesim', (e) => onGame(e.detail));
-    $('rt-motion').onchange = repose;
+    for (const id of ['rt-lo', 'rt-hi', 'rt-maxd']) $(id).oninput = updateWeights;
     $('rt-wcol').onchange = recolor;
-    $('rt-play').onclick = () => { $('play').click(); syncPlay(); };
-    // clip / in place / record: the Animate tab's controls (one playback state)
-    $('rt-clip').onmousedown = syncClip;
-    $('rt-clip').onchange = () => { $('clip').value = $('rt-clip').value; $('clip').dispatchEvent(new Event('change')); syncPlay(); };
-    $('rt-inplace').onchange = () => { $('inplace').checked = $('rt-inplace').checked; $('inplace').dispatchEvent(new Event('change')); syncPlay(); };
-    $('rt-rec').onclick = () => { $('rec-start').click(); syncPlay(); };
-    setInterval(() => { if (R.active) syncPlay(); }, 500);   // play / record buttons follow the Animate tab's state
-    $('rt-frame').oninput = () => { $('frame').value = $('rt-frame').value; $('frame').dispatchEvent(new Event('input')); syncPlay(); };
-    document.addEventListener('tailor:animframe', syncPlay);
-    $('rt-root').onchange = () => applyRoot(lastAnim);
+    $('rt-hidebody').onchange = applyView;
+    $('rt-clip').onmousedown = syncClips;
+    $('rt-clip').onchange = () => { gameButtons(); if (R.live) startGame(); };
+    $('rt-inplace').onchange = () => { if (R.live) startGame(); };
+    $('rt-gsim').onclick = startGame;
+    $('rt-gstop').onclick = stopGame;
+    document.addEventListener('tailor:game', (e) => onGame(e.detail));
+    document.addEventListener('tailor:gameframe', (e) => onGameFrame(e.detail));
     document.addEventListener('tailor:recorded', () => {
-      // a new recording / reset: the skin measured the old one
-      if (R.skin) { R.skin = null; R.w = null; updateWeights(); $('rt-skin-info').textContent = 'recording changed: skin again'; }
-      R.game = null; $('rt-gsim-info').textContent = ''; $('rt-gsim').disabled = true;
-      lastAnim = null; setRoot([0, 0, 0]);
-      setTimeout(syncPlay, 0);
+      // a new recording / reset: the skin measured the old one (the server stops the game cloth itself)
+      if (R.skin) { R.skin = null; R.w = null; updateWeights(); applyBodyMask(false); $('rt-skin-info').textContent = 'recording changed: skin again'; }
+      gameButtons();
     });
     document.addEventListener('tailor:tab', (e) => {
       R.active = e.detail.tab === 'retopo';
+      if (!R.active) stopGame();                        // the game cloth is a Retopo tab view
+      if (R.active) syncClips();
       if (R.active && quadTopology() && (R.stale || !R.data)) schedule(0);
-      applyView(); applyFlat(); syncPlay();
-      applyRoot(lastAnim);                    // root motion only while this tab is open
+      applyView(); applyFlat(); gameButtons();
     });
   },
   /** A new arranged garment mesh was built (or null): rebuild the retopo for it. */
   onMesh(m) {
-    if (!m) { R.data = null; clearObjects(); R.ctx.patternView()?.setRetopo({}); summary(); return; }
-    // the meshes of the cloth view are new objects: keep our visibility rules
-    R.cloth = null;
+    stopGame();
+    if (!m) { R.live = R.starting = false; R.data = null; clearObjects(); R.ctx.patternView()?.setRetopo({}); summary(); return; }
     R.stale = true;                                   // rebuilt when the Retopo tab is (or gets) open
     if (R.active && quadTopology()) schedule(250);
     else applyView();

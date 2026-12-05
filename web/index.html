@@ -3,16 +3,53 @@
 <head>
 <meta charset="utf-8">
 <title>Tailor RS</title>
-<link rel="stylesheet" href="/style.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/theme.css">
+<link rel="stylesheet" href="/app.css">
+<script>
+document.documentElement.dataset.theme = localStorage.getItem('tailor-theme') || 'light';
+// show script errors on the page (a module that fails to load leaves the UI silently empty)
+window.addEventListener('error', (e) => {
+  const m = (e.message || ('failed to load ' + (e.target && (e.target.src || e.target.href)))) + (e.filename ? ' @ ' + e.filename + ':' + e.lineno : '');
+  const show = () => { const d = document.createElement('div'); d.className = 'js-err'; d.textContent = 'JS error: ' + m; document.body.prepend(d); };
+  document.body ? show() : addEventListener('DOMContentLoaded', show);
+}, true);
+</script>
 <script type="importmap">
 { "imports": {
-  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  "three": "/vendor/three/build/three.module.js",
+  "three/addons/": "/vendor/three/examples/jsm/"
 } }
 </script>
 </head>
 <body>
-<div id="view"><div id="hud">Tailor RS</div></div>
+<header id="menubar">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+      <rect x="3" y="3" width="8" height="8" rx="1.5" fill="#A9BEEF"/><rect x="13" y="3" width="8" height="8" rx="1.5" fill="#A8D5B5"/>
+      <rect x="3" y="13" width="8" height="8" rx="1.5" fill="#C6B6EC"/><circle cx="17" cy="17" r="4" fill="#F0B27F"/>
+    </svg>
+    <span>tailor</span><small>rs</small>
+  </div>
+  <span class="sep"></span>
+  <nav id="tabs">
+    <button data-tab="tailor" class="on">tailor</button>
+    <button data-tab="animate">animate</button>
+    <button data-tab="retopo">retopo</button>
+  </nav>
+  <span class="spacer"></span>
+  <button id="theme-btn" title="switch light / dark">◐ dark</button>
+  <span class="pill" id="clock"></span>
+</header>
+<main id="desk">
+<section class="win" id="win-view">
+  <div class="win-title"><span class="box l"></span><span class="ttl">3D View</span><span class="box r"></span></div>
+  <div id="view"><div id="hud">Tailor RS</div></div>
+</section>
+<section class="win" id="win-pat">
+  <div class="win-title"><span class="box l"></span><span class="ttl">Pattern</span><span class="box r"></span></div>
 <div id="pat">
   <div id="pat-bar">
     <button id="pat-fit" class="small">Fit view</button>
@@ -24,49 +61,10 @@
   </div>
   <div id="pat-box"></div>
 </div>
+</section>
+<section class="win" id="win-side">
+  <div class="win-title"><span class="box l"></span><span class="ttl" id="side-title">Tailor</span><span class="box r"></span></div>
 <div id="side">
-  <h1>Tailor RS <small>Pattern Studio</small></h1>
-
-  <div id="statusbox">
-    <h2>M0 checks</h2>
-    <div class="chk" id="chk-server"><span class="ico">?</span><span class="txt">server up</span></div>
-    <div class="chk" id="chk-rs"><span class="ico">?</span><span class="txt">tailor_rs imported</span></div>
-    <div class="chk" id="chk-body"><span class="ico">?</span><span class="txt">body loaded (expect 18,056 verts)</span></div>
-    <div class="chk" id="chk-stream"><span class="ico">?</span><span class="txt">Rust stream fps</span></div>
-    <h2>M1 checks</h2>
-    <div class="chk" id="chk-lbsrest"><span class="ico">?</span><span class="txt">Rust LBS rest pose = package rest verts (load a body)</span></div>
-    <div class="chk" id="chk-lbsref"><span class="ico">?</span><span class="txt">Rust LBS = numpy reference on a walk frame</span></div>
-    <div class="chk" id="chk-sdfsign"><span class="ico">?</span><span class="txt">SDF sign: torso centre &lt; 0, 0.5 m in front &gt; 0</span></div>
-    <div class="chk" id="chk-sdfbake"><span class="ico">?</span><span class="txt">SDF bake time at 1 cm (&lt; 1 s)</span></div>
-    <div class="chk" id="chk-girths"><span class="ico">?</span><span class="txt">girths: waist / bust / hip</span></div>
-    <div class="chk" id="chk-parts"><span class="ico">?</span><span class="txt">every vertex has a body part</span></div>
-    <div class="chk" id="chk-anim"><span class="ico">?</span><span class="txt">animation playback (Animate tab)</span></div>
-    <h2>M2 checks</h2>
-    <div class="chk" id="chk-m2valid"><span class="ico">?</span><span class="txt">all presets valid (closed, CCW, simple)</span></div>
-    <div class="chk" id="chk-m2seam"><span class="ico">?</span><span class="txt">seam length mismatch max</span></div>
-    <div class="chk" id="chk-m2fix"><span class="ico">?</span><span class="txt">Unity fixtures match</span></div>
-    <div class="chk" id="chk-m2fit"><span class="ico">?</span><span class="txt">fit params for the loaded body (load a body)</span></div>
-    <h2>M3 checks</h2>
-    <div class="chk" id="chk-m3count"><span class="ico">?</span><span class="txt">counts vs Unity fixtures (particles, triangles, edges, hinges, seam pairs)</span></div>
-    <div class="chk" id="chk-m3angle"><span class="ico">?</span><span class="txt">min triangle angle; every seam paired</span></div>
-    <div class="chk" id="chk-m3pen"><span class="ico">?</span><span class="txt">initial body penetration (load a body)</span></div>
-    <div class="chk" id="chk-m3gap"><span class="ico">?</span><span class="txt">initial seam gap (cm)</span></div>
-    <div class="chk" id="chk-m3strain"><span class="ico">?</span><span class="txt">initial strain of the arranged pieces</span></div>
-    <div class="chk" id="chk-m3time"><span class="ico">?</span><span class="txt">arrange + mesh build time</span></div>
-    <h2>M4 checks</h2>
-    <div class="chk" id="chk-m4unity"><span class="ico">?</span><span class="txt">Unity trajectory match (cargo test -p tailor-sim)</span></div>
-    <div class="chk" id="chk-m4strain"><span class="ico">?</span><span class="txt">drape avg strain after 300 frames (press Simulate)</span></div>
-    <div class="chk" id="chk-m4gap"><span class="ico">?</span><span class="txt">max seam gap after 300 frames</span></div>
-    <div class="chk" id="chk-m4pen"><span class="ico">?</span><span class="txt">body penetration (% of particles)</span></div>
-    <div class="chk" id="chk-m4time"><span class="ico">?</span><span class="txt">ms per frame</span></div>
-  </div>
-
-  <div class="seg" id="tabs">
-    <button data-tab="tailor" class="on">1 Tailor</button>
-    <button data-tab="animate">2 Animate</button>
-    <button data-tab="retopo">3 Retopo</button>
-  </div>
-
   <div class="tab" id="tab-tailor">
     <h2>Body</h2>
     <div class="row"><select id="jobs" style="flex:1;width:auto;min-width:0"></select></div>
@@ -109,7 +107,8 @@
     <div class="sl"><div class="sl-h"><span>Slow motion</span><span class="mono" id="sim-slowval">1.0x</span></div>
       <input type="range" id="sim-slow" min="1" max="4" step="0.5" value="1"></div>
     <div class="row"><label><input type="checkbox" id="sim-self" checked> self-collision</label>
-      <label><input type="checkbox" id="sim-strain"> strain colours</label></div>
+      <label><input type="checkbox" id="sim-strain"> strain colours</label>
+      <label><input type="checkbox" id="sim-gpu" checked> GPU</label></div>
     <div class="mut small">Strain colours: blue 0% - green 3% - red &gt;= 15% (largest edge strain at each particle). The body stays shown.</div>
 
     <h2>Body checks</h2>
@@ -192,32 +191,32 @@
       <input type="range" id="rt-hi" min="1" max="20" step="0.5" value="6"></div>
     <div class="sl"><div class="sl-h"><span>Max distance (sim weight 1)</span><span class="mono" id="rt-maxdval">10 cm</span></div>
       <input type="range" id="rt-maxd" min="1" max="30" step="1" value="10"></div>
-    <div class="row"><button id="rt-gsim" disabled>Simulate game cloth</button><span id="rt-gsim-info" class="mut small"></span></div>
-    <div class="row"><span class="mut" style="flex:0 0 56px">Motion</span>
-      <select id="rt-motion" style="flex:1;min-width:0"><option value="game">game cloth (low-res sim + skinning)</option>
-        <option value="skin">skinned only</option><option value="sim">high-res sim (recorded)</option></select></div>
-    <div class="row"><label><input type="checkbox" id="rt-root"> root motion (playback of an in-place recording travels;
-      display only, the cloth was simulated in place)</label></div>
     <div class="row"><label><input type="checkbox" id="rt-wcol"> colour by sim weight (blue = skinned, red = simulated)</label></div>
-    <div class="row">
-      <select id="rt-clip" style="flex:1;width:auto;min-width:0"><option value="">(rest pose)</option></select>
-      <label style="flex:0 0 auto"><input type="checkbox" id="rt-inplace"> in place</label>
-      <button id="rt-rec" disabled title="record the cloth over this clip (same as the Animate tab)">● Record</button>
-    </div>
-    <div class="row">
-      <button id="rt-play" disabled>Play</button>
-      <input type="range" id="rt-frame" min="0" max="0" step="1" value="0" style="flex:1" disabled>
-      <span id="rt-framelbl" class="mono">-</span>
-    </div>
+    <div class="row"><label><input type="checkbox" id="rt-hidebody" checked> hide the body under the clothes</label><span id="rt-hideinfo" class="mut small"></span></div>
     <div id="rt-wstats" class="mut small"></div>
-    <p class="mut small">Each game vertex copies the skin weights of the nearest body vertex in the A-pose (the bind pose, where
-      the cloth was draped), smoothed over the game mesh, 4 bones max. Over the recording, the distance between the simulated
-      cloth and that skinning gives each vertex a simulation weight: 0 below "skinned below", 1 from "simulated from"
-      (smooth in between). "Simulate game cloth" runs the same solver on the game mesh the way an engine drives cloth:
-      weight-0 vertices follow the skinning, the others are simulated within weight x max distance of their skinned
-      position, colliding with the body.</p>
+
+    <h2>Game cloth (live)</h2>
+    <div class="row">
+      <select id="rt-clip" style="flex:1;width:auto;min-width:0"><option value="">(pick a clip)</option></select>
+      <label style="flex:0 0 auto"><input type="checkbox" id="rt-inplace"> in place</label>
+    </div>
+    <div class="row"><button id="rt-gsim" disabled>▶ Play game cloth</button><button id="rt-gstop" disabled>■ Stop</button></div>
+    <div id="rt-gsim-info" class="mut small"></div>
+    <p class="mut small">Game vertices touching the body take the skin weights of the body surface under them in the A-pose (the
+      bind pose, where the cloth was draped), so they move exactly like the skin; loose cloth (a skirt) gets weights
+      interpolated over the cloth from the touching part, smoothed; 4 bones max. The bind is pushed out to 8 mm from the body.
+      Body triangles covered by the game mesh in every frame of the recording (skin kept along the neck, sleeve ends and hems)
+      are hidden, as games do: whatever the skinning does at the shoulder folds, the body cannot show through the cloth there.
+      The cloth recording (Animate tab) measures how far the
+      simulated cloth gets from that skinning, which gives each vertex a simulation weight: 0 below "skinned below", 1 from
+      "simulated from" (smooth in between). The live game cloth runs the same solver (GPU) on the game mesh the way an engine
+      drives cloth, looping the clip in real time: weight-0 vertices follow the skinning, the others are simulated within
+      weight x max distance of their skinned position, colliding with the body. The sliders act live. The first loop is slower
+      (the body collision field of each clip frame is baked once).</p>
   </div>
 </div>
+</section>
+</main>
 <script type="module" src="/app.js"></script>
 </body>
 </html>

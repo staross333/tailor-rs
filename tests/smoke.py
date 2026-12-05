@@ -34,7 +34,7 @@ assert len(data) == expect
 V = hdr["vcount"]
 html = get("/").decode("utf-8")
 print("index.html bytes", len(html))
-for p in ("/app.js", "/style.css"):
+for p in ("/app.js", "/theme.css", "/app.css"):
     print(p, len(get(p)))
 assert "M1 checks" in html
 

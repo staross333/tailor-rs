@@ -17,12 +17,10 @@ let view = null;
 // M3 mesh state: build / arrange on the server (debounced), result handed to the 3D view (`Garments.onMesh`) and 2D view
 const mesh = { spacing: 1.2, style: 'grid', auto: true, busy: false, again: false, timer: 0, seq: 0, last: null, checkKey: '' };
 
+// milestone checks (CHECKS.md): kept in window.tailorChecks, read them in the browser console
 function chk(id, state, text) {
-  const e = $('chk-' + id);
-  if (!e) return;
-  e.className = 'chk ' + (state === true ? 'ok' : state === false ? 'bad' : '');
-  e.querySelector('.ico').textContent = state === true ? '✓' : state === false ? '✗' : '?';
-  if (text) e.querySelector('.txt').textContent = text;
+  const all = (window.tailorChecks ||= {});
+  all[id] = { ok: state, text: text || all[id]?.text || '' };
 }
 
 async function api(path, body) {
@@ -58,7 +56,7 @@ function buildSlots() {
         <div class="row">
           <button class="small fit">Fit to body</button>
           <label class="tightl" hidden style="flex:0 0 auto"><input type="checkbox" class="tight"> tight</label>
-          <button class="small reset" style="background:#3a3f4a">Reset</button>
+          <button class="small reset">Reset</button>
         </div>
         <div class="mut small status"></div>
         <div class="sliders"></div>
