@@ -1,7 +1,7 @@
 """Sanity check of server.lead_mats: t=0 -> identity, t=1 -> clip frame 0; body size stays sane in between."""
 import sys
 import numpy as np
-from tailor_app import server
+from toile import server
 
 job = sys.argv[1] if len(sys.argv) > 1 else "48a4f2b9"
 clip = sys.argv[2] if len(sys.argv) > 2 else "walk"

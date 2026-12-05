@@ -1,5 +1,5 @@
 @echo off
-rem tailor-rs launcher (Pattern Studio)
+rem Toile launcher, dev checkout (the release zip has its own Toile.bat)
 cd /d "%~dp0"
 if not exist ".venv\Scripts\python.exe" (
   echo [!] .venv not found. Create it first:
@@ -14,5 +14,5 @@ set "VIRTUAL_ENV=%~dp0.venv"
 set "PYTHONPATH=%~dp0python"
 if "%PORT%"=="" set PORT=8770
 start "" "http://127.0.0.1:%PORT%/"
-".venv\Scripts\python.exe" -m tailor_app
+".venv\Scripts\python.exe" -m toile
 pause

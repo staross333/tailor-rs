@@ -1,6 +1,14 @@
-# tailor-rs
+# Toile
 
-Rust core + Python + web UI port of the Unity Tailor Pattern Studio. See `PLAN.md` for architecture and milestones.
+*Toile*: in couture, the quick muslin test version of a garment made before the real one.
+
+Garment pattern studio + cloth simulation for SOMA-X characters (from [somax-char](#run)): parametric patterns fitted to
+the body, drape, animated cloth, retopo + skinning of a game mesh. Rust core (crates `tailor-*`, Python module
+`tailor_rs`) + Python server (`python/toile`) + web UI. **Pre-release.**
+
+Releases: Windows x64 zip on the GitHub Releases page (see `RELEASING.md`); unzip, run `Toile.bat`.
+
+Started as a port of the Unity Tailor Pattern Studio. See `PLAN.md` for architecture and milestones.
 Status: M4 (static drape, CPU solver) implemented on top of M3 (Garment mesh + arrangement), M2 (Patterns), M1 (Body) and the M0 scaffold.
 The milestone checks are listed in `CHECKS.md`. The page no longer shows them; type `tailorChecks` in the browser console.
 
@@ -52,7 +60,7 @@ into the open page's session and screenshots it), `scripts/hot.py <tag>` (where 
 `scripts/band.py` (waistband during the drape), `scripts/build_py.sh` + `scripts/py.sh` (build the module into
 `build/pymod` and run Python with it, while the server keeps the `.venv` copy loaded).
 
-### Body showing through the skinned game mesh (Retopo tab, `python/tailor_app/skin.py`)
+### Body showing through the skinned game mesh (Retopo tab, `python/toile/skin.py`)
 
 What game assets do, all three:
 - *Exact weights where the cloth touches* (as in "Robust Skin Weights Transfer via Weight Inpainting", SIGGRAPH Asia
@@ -90,8 +98,9 @@ If maturin complains that both `VIRTUAL_ENV` and `CONDA_PREFIX` are set, clear `
 
 ## Run
 
-`run_app.bat` (activates `.venv`, sets `PYTHONPATH=python`, runs `python -m tailor_app`, opens
-http://127.0.0.1:8770/). Jobs are read from `D:\Dev\somax-char\jobs` (override with env `SOMA_JOBS`).
+`run_app.bat` (activates `.venv`, sets `PYTHONPATH=python`, runs `python -m toile`, opens
+http://127.0.0.1:8770/). somax-char is expected next to this repo (`../somax-char`; override with env `SOMAX_CHAR`):
+jobs are read from its `jobs` folder (override with env `SOMA_JOBS`), animation clips from `data/anims`.
 
 ## Layout
 
@@ -122,7 +131,7 @@ http://127.0.0.1:8770/). Jobs are read from `D:\Dev\somax-char\jobs` (override w
   `BodyShape` (`.params() / .report`, `BodyShape.dress_form(figure)`), `build_garments(pattern_jsons, spacing_cm, style,
   fabrics, shape, sdf, layering)` -> `GarmentSet` (`positions() (N,3)`, `tris() (T,3)`, `piece_ids()`, `uv()`, `garment_ids()`,
   `seam_pairs() (S,2)`, `piece_names()`, `garment_info()`, `stats()`, `arrange(shape, sdf, layering)`))
-- `python/tailor_app` - FastAPI server (`server.py`), SOMA job + BVH clip IO (`soma_io.py`; clips via somax-char
+- `python/toile` - FastAPI server (`server.py`), SOMA job + BVH clip IO (`soma_io.py`; clips via somax-char
   `scripts/anim_bvh.py::clip_world`, loaded from file, nothing copied)
 - `web/` - static three.js UI (no build step)
 - `tests/smoke.py` - run against a running server; `tests/inspect_pkg.py` - dev diagnostic of a package.npz

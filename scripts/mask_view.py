@@ -31,7 +31,7 @@ if len(sys.argv) > 2 and sys.argv[2] == "restore":
 variant = sys.argv[1] if len(sys.argv) > 1 else "both"
 py = f'''
 import numpy as np, importlib
-from tailor_app import skin as skm
+from toile import skin as skm
 importlib.reload(skm)
 sk = w.skin["sk"]; rt = w.skin["rt"]; r = w.skin["rec"]
 ent = srv.get_entry(w.job); body = ent["body"]

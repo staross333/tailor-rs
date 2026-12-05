@@ -16,7 +16,7 @@ import time
 
 import numpy as np
 
-from tailor_app import server
+from toile import server
 
 TAG = sys.argv[1] if len(sys.argv) > 1 else "base"
 opts = {"job": "48a4f2b9", "clip": "walk", "drape": "300", "seconds": "3", "garments": "shirt,skirt", "layers": "1",

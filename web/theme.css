@@ -1,5 +1,5 @@
-/* geos-theme v1 — shared look for tailor-rs and its sister apps.
-   Source of truth: tailor-rs/web/theme.css. Copy this file as-is; put app-specific rules (and token overrides) in app.css.
+/* geos-theme v1 — shared look for toile and its sister apps.
+   Source of truth: toile/web/theme.css. Copy this file as-is; put app-specific rules (and token overrides) in app.css.
 
    "Modern GEOS" desktop look: dot-grid wallpaper, soft-shadow windows, quiet title bars.
    Pastel blue accent (--acc) for actions, apricot highlight (--hl) for selection markers / focus.

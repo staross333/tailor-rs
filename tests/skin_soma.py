@@ -4,7 +4,7 @@ import struct
 import sys
 import time
 
-from tailor_app import server
+from toile import server
 
 JOB = sys.argv[1] if len(sys.argv) > 1 else "48a4f2b9"
 CLIP = sys.argv[2] if len(sys.argv) > 2 else "walk"

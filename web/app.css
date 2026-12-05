@@ -1,4 +1,4 @@
-/* Tailor RS — app-specific styles. Loaded after theme.css (the shared look, see its header). */
+/* Toile — app-specific styles. Loaded after theme.css (the shared look, see its header). */
 :root, html[data-theme=light] {
   --pat-bg:#FBFBF8;
   --grid1:#E2E1D9;

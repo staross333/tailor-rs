@@ -4,7 +4,7 @@ import sys
 
 import numpy as np
 
-from tailor_app import server
+from toile import server
 
 tag = sys.argv[1]
 F = np.load(f"debug/rec_{tag}.npy")

@@ -5,7 +5,7 @@ import sys
 
 import numpy as np
 
-from tailor_app import server
+from toile import server
 
 params = {"gpu": True}
 frames = 300

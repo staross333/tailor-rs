@@ -8,7 +8,10 @@ import numpy as np
 
 import tailor_rs
 
-JOBS_ROOT = os.environ.get("SOMA_JOBS", r"D:\Dev\somax-char\jobs")
+# somax-char checkout: env SOMAX_CHAR, else a "somax-char" folder next to this repo / install folder.
+SOMAX_ROOT = os.environ.get(
+    "SOMAX_CHAR", os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "somax-char")))
+JOBS_ROOT = os.environ.get("SOMA_JOBS", os.path.join(SOMAX_ROOT, "jobs"))
 
 
 def list_jobs(root: str = JOBS_ROOT) -> list[dict]:
@@ -96,7 +99,6 @@ def make_body(pkg: dict):
 
 # BVH clips: the pure-numpy `clip_world` of somax-char (scripts/anim_bvh.py), loaded from its file so that the
 # somax-char scripts directory does not have to be on sys.path (no name clashes).
-SOMAX_ROOT = os.environ.get("SOMAX_CHAR", r"D:\Dev\somax-char")
 ANIM_DIR = os.path.join(SOMAX_ROOT, "data", "anims")
 _anim_mod = None
 

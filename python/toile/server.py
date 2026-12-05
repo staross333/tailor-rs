@@ -60,7 +60,7 @@ from . import soma_io
 
 WEB_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "web"))
 
-app = FastAPI(title="tailor-rs")
+app = FastAPI(title="Toile")
 
 # ------------------------------------------------------------------------------------------------ caches
 _lock = threading.RLock()
@@ -1260,7 +1260,7 @@ class RetopoReq(GarmentsReq):
 @app.post("/api/retopo")
 def retopo_route(req: RetopoReq):
     """Game topology (QuadPlanes) of the garments of a /api/garments request (same build, cached), plus the locator that
-    poses it from the simulation positions (`tailor_app.retopo.payload` documents the binary layout)."""
+    poses it from the simulation positions (`toile.retopo.payload` documents the binary layout)."""
     from . import retopo as rt_mod
     base = GarmentsReq(job=req.job, garments=req.garments, spacing=req.spacing, style=req.style, layering=req.layering, figure=req.figure)
     gs, meta = build_cached(base)
@@ -1291,7 +1291,7 @@ def _store_blob(kind: str, data, token: str | None = None) -> str:
 
 @app.get("/api/skin/{token}")
 def skin_route(token: str):
-    """The skinned game mesh of the last `skin` command (`tailor_app.skin.payload` documents the layout)."""
+    """The skinned game mesh of the last `skin` command (`toile.skin.payload` documents the layout)."""
     with _lock:
         b = _skins.get(token)
     if b is None:

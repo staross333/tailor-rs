@@ -9,7 +9,7 @@ import time
 import numpy as np
 
 sys.path.insert(0, __file__.rsplit("tests", 1)[0] + "python")
-from tailor_app import server  # noqa: E402
+from toile import server  # noqa: E402
 
 pos_args = [a for a in sys.argv[1:] if "=" not in a]
 job, presets = pos_args[0], pos_args[1].split(",")

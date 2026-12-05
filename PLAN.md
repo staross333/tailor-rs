@@ -1,7 +1,7 @@
-# tailor-rs — plan
+# Toile (tailor-rs) — plan
 
-Port of the Unity "Tailor" Pattern Studio (D:\Dev\Unity_claude_test\tailor) to **Rust core + Python + web UI**,
-consuming characters from **somax-char** (D:\Dev\somax-char).
+Port of the Unity "Tailor" Pattern Studio (a separate Unity project) to **Rust core + Python + web UI**,
+consuming characters from **somax-char** (a checkout next to this repo, or env `SOMAX_CHAR`).
 
 **MVP** = import SOMA character → tailor parametric garments on it → simulate drape → animate (record sim over a clip)
 → retopo (quad planes) visualised on the animation. **Not in MVP**: game/engine export, GPU solver, materials UI,
@@ -27,7 +27,7 @@ tailor-rs/
                              collision + friction, self-contact (OGC bounds), animated body keys, in-place/heading
                              frame forces, recording
     tailor-py/               PyO3 bindings (maturin) -> python module `tailor`
-  python/tailor_app/
+  python/toile/
     soma_io.py               read somax-char job: package.npz (rest mesh, weights, bind), BVH via anim_bvh.clip_world
     body.py                  LBS -> body frames (F,V,3) + part labels from weights; landmarks / girths
     server.py                FastAPI + websocket: session state, step commands, binary frame streaming
@@ -59,7 +59,7 @@ Each milestone ends with something visible in the browser and a check against Un
 
 | # | Milestone | Content | Done when |
 |---|---|---|---|
-| M0 | Scaffold | cargo workspace, maturin build into a venv, FastAPI server serving `web/`, three.js view of a test mesh | `python -m tailor_app` opens a page, Rust fn callable from Python |
+| M0 | Scaffold | cargo workspace, maturin build into a venv, FastAPI server serving `web/`, three.js view of a test mesh | `python -m toile` opens a page, Rust fn callable from Python |
 | M1 | Body | load package.npz, triangulate, LBS posing from BVH, body parts from weights, SDF grid bake (CPU, rayon), landmarks + girths (port SomaLandmarks/BodyFitter measurements) | character shown + animated in the 3D view; girths match Unity on the same body (±1 cm) |
 | M2 | Patterns | pattern model + generators (shirt, tight shirt, skirt, trousers) + PatternFit + presets; 2D pattern view in the browser with parameter sliders | pattern outlines identical to Unity fixtures (JSON dump) |
 | M3 | Garment mesh | Triangulator, GarmentBuilder (seams, hinges, folds), StudioArranger | piece meshes placed around the body in 3D; vertex/triangle counts ≈ Unity |

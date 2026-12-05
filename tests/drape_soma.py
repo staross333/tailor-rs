@@ -10,7 +10,7 @@ import sys
 import time
 
 sys.path.insert(0, __file__.rsplit("tests", 1)[0] + "python")
-from tailor_app import server  # noqa: E402  (also loads the job cache)
+from toile import server  # noqa: E402  (also loads the job cache)
 
 args = [a for a in sys.argv[1:] if "=" not in a]
 job = args[0] if args else "48a4f2b9"

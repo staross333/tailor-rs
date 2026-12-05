@@ -1,6 +1,6 @@
 """Body showing through the skinned game mesh (Retopo tab), on the live server's last recording + skin.
 
-Reloads tailor_app.skin in the server, re-skins the shown game mesh and reports per sampled clip frame the game vertices
+Reloads toile.skin in the server, re-skins the shown game mesh and reports per sampled clip frame the game vertices
 inside the body (posed body SDF), for the old weights (nearest body vertex, smoothed everywhere, no push-out) and the new
 skinning, and how much of the body the hide mask removes.
 
@@ -12,7 +12,7 @@ import urllib.request
 CODE = r'''
 import importlib, time
 import numpy as np
-from tailor_app import skin as skm
+from toile import skin as skm
 importlib.reload(skm)
 if w.skin is None:
     raise ValueError("skin the game mesh first (Retopo tab)")

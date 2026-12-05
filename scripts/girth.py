@@ -5,7 +5,7 @@ import sys
 
 import numpy as np
 
-from tailor_app import server
+from toile import server
 
 JOB = sys.argv[1] if len(sys.argv) > 1 else "48a4f2b9"
 m, mj = server.rest_measure(JOB)

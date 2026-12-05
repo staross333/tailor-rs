@@ -1,4 +1,4 @@
-// Debug bridge: lets the dev tools on the server (GET/POST /api/debug/..., see python/tailor_app/debug.py) look into this
+// Debug bridge: lets the dev tools on the server (GET/POST /api/debug/..., see python/toile/debug.py) look into this
 // page: screenshot of the 3D view, UI state (visible inputs / buttons / info lines), console log, and JS evaluation with
 // the app objects. The page keeps a websocket to /ws/debug open (reconnects after a server restart).
 

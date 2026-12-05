@@ -780,7 +780,7 @@ Retopo.init({
   positions: () => (garmentMesh ? garmentMesh.geometry.attributes.position.array : null),
   bodyMesh: () => S.bodyMesh,                       // the skin's hide mask removes its triangles under the clothes
 });
-// debug bridge (python/tailor_app/debug.py): what the server-side dev tools can reach as `T` in /api/debug/eval
+// debug bridge (python/toile/debug.py): what the server-side dev tools can reach as `T` in /api/debug/eval
 Debug.init({
   THREE, scene, camera, renderer, controls, $, S, A, Sim, Retopo, Garments, GarmentView,
   sim: Sim.state, retopo: Retopo.state,

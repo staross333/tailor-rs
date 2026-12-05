@@ -1,12 +1,17 @@
-"""Dev diagnostic: inspect a somax-char package.npz and check the Unity SomaLandmarks.json against it.
-python tests/inspect_pkg.py [job]"""
+"""Dev diagnostic: inspect a somax-char package.npz and check the landmarks (crates/tailor-body/data/soma_landmarks.json,
+the Unity-defined SomaLandmarks.json) against it.
+python tests/inspect_pkg.py [job]   (jobs folder: env SOMA_JOBS / SOMAX_CHAR, as the app)"""
 import json
+import os
 import sys
 
 import numpy as np
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+from toile.soma_io import JOBS_ROOT  # noqa: E402
+
 job = sys.argv[1] if len(sys.argv) > 1 else "48a4f2b9"
-z = np.load(rf"D:\Dev\somax-char\jobs\{job}\fit\package.npz", allow_pickle=False)
+z = np.load(os.path.join(JOBS_ROOT, job, "fit", "package.npz"), allow_pickle=False)
 print({k: (z[k].shape, str(z[k].dtype)) for k in z.files})
 names = [str(s) for s in z["joint_names"]]
 print(len(names), names)
@@ -32,7 +37,7 @@ for n in ("Hips", "LeftArm", "RightArm", "LeftShin", "LeftFoot", "Head", "LeftFo
 W = z["mid_weights"]
 print("W shape", W.shape, "rowsum", W.sum(1).min(), W.sum(1).max(), "nnz/row max", (W > 0).sum(1).max())
 
-L = json.load(open(r"D:\Dev\Unity_claude_test\tailor\Assets\Tailor\Resources\SomaLandmarks.json"))
+L = json.load(open(os.path.join(os.path.dirname(__file__), "..", "crates", "tailor-body", "data", "soma_landmarks.json")))
 for g in L["girths"][:6]:
     v0, v1, t = np.array(g["v0"]), np.array(g["v1"]), np.array(g["t"])
     el = np.linalg.norm(V[v0] - V[v1], axis=1)
