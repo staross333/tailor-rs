@@ -2,6 +2,79 @@
 
 Rust core + Python + web UI port of the Unity Tailor Pattern Studio. See `PLAN.md` for architecture and milestones.
 Status: M4 (static drape, CPU solver) implemented on top of M3 (Garment mesh + arrangement), M2 (Patterns), M1 (Body) and the M0 scaffold.
+The milestone checks are listed in `CHECKS.md`. The page no longer shows them; type `tailorChecks` in the browser console.
+
+**Debug API** (localhost only, for remote debugging with curl): `GET /api/debug` lists the endpoints. The open page
+connects itself (`web/debug.js`), so `/api/debug/shot` saves a screenshot of the 3D view to `debug/<name>.png`,
+`/api/debug/ui` returns the visible UI state, `/api/debug/logs` the console, `POST /api/debug/eval` runs JS in the page,
+`/api/debug/sim` summarises the simulation sessions, and `POST /api/debug/py` runs Python on a session's worker thread
+(`w` = SimWorker, `save(name, array)` writes `debug/<name>.npy`). Check: `python tests/debug_api.py [port] [job]`.
+
+**Seam repair** (animated body, SimParams `seam_repair`, on by default): a seam pair that a limb splits during the motion
+(the line between the two particles goes through the body, or they are pinched on both sides of it) gets the cloth
+around it (`seam_repair_radius`, 3 cm) out of body collision while the seam closes at `seam_repair_speed` (1 m/s);
+the seam stays hidden in the fold instead of opening around the arm. Stats: `seam_repair` (pairs) and
+`seam_repair_particles`. Check: `python tests/seam_repair.py [job] [clip] [drape frames] [seconds] [on,off]`.
+
+**Animated cloth robustness** (all on by default; the Unity reference tests use `SimParams::unity_reference()` without them).
+Prior art: per-cloth collider sets of game engines / collision groups of Marvelous and Houdini, skirt proxy colliders,
+Baraff, Witkin & Kass "Untangling Cloth" (2003) for pinches, Provot (1995) strain limiting.
+- *Collision layers* (`tailor_body::layers`, `Body.bake_layers`): the recorder bakes 4 body fields per key into one grid
+  (layer 0 full body, 1 no arms, 2 skirt = no arms + the convex hull of the legs per height, 3 arms only; part subsets are
+  closed with a fan cap over each cut). Each particle collides with one layer (`Simulation.set_body_layers`, `plane` bits
+  3-4), chosen at record start (`SimWorker.body_layers`): skirts (`skirt`, `pleated`) layer 2 (never pulled between the
+  legs, a stride spreads the skirt like a cone), cloth resting on an arm in the drape layer 3, the rest layer 1 (a torso
+  panel is not squeezed / wrapped by the arm swinging next to it). The record command takes `layers: false` to go back
+  to the single full-body field.
+- *Layer split* (`layer_split`): no cloth-cloth contacts between arm cloth (layer 3) and the rest. The two are pushed by
+  different body parts, so an arm pressing its sleeve against the torso panel is a pinch the contacts cannot resolve.
+- *Tangle release* (`tangle_release`, `tangle_strain` 35%, `tangle_relax` 15%, `tangle_radius` 2 cm): overstretched
+  fabric means contacts fight the body or each other (shirt hem caught under the band); that patch leaves the cloth
+  contacts until it relaxes, i.e. mesh integrity before exact layering. Stats: `tangle_released`.
+- *Body-relative displacement bound*: the OGC bound (0.45 x distance to the nearest other cloth, a few mm where layers
+  touch) is measured from the last query position, which moves with the body: the whole cloth with the mean body velocity
+  (root motion), cloth on the body (within 2 cm, fading out at 5 cm) with the body under it. Before, touching layers
+  (sleeve on torso when the arms come down, shirt hem on the band) could move ~0.3 m/s at most and were left behind,
+  frozen, as soon as the character walked (root motion).
+- *Air drag with root motion* (`drag_root_follow` 0.7, like Unity Cloth `worldVelocityScale`): the air moves along with
+  70% of the root motion, so walking does not lift the back panel off the body.
+- *Strain limiting* (`strain_limit` 15%, `band_strain_limit` 3% for band / collar / cuff pieces, `strain_iters` 2 Jacobi
+  passes per substep, CPU + GPU `k_strain`): no fabric edge stretches beyond its limit.
+
+Walk clip, shirt + skirt, 3 s (`tests/anim_quality.py`): mean strain 10.0% -> 3.1%, particles over 25% strain 7.1% ->
+0.6%, worst frame 44.8% -> 5.9%, max seam gap 6.4 -> 1.3 cm, no shredded hem, no shirt cloth wrapped around an arm.
+Recording costs ~110 ms per key for the layer bake (two half-body bakes) instead of ~95 ms.
+
+Tools: `tests/anim_quality.py <tag> [clip=] [seconds=] [layers=0|1] [param=value ...]` (in process: drape, record, per
+piece strain / deviation from skinning / limb capture / own-layer penetration, frames to `debug/rec_<tag>.npy`),
+`tests/layers_check.py` (layer signs + bake time), `scripts/show.py <tag> <frames> [cam=...]` (puts a saved recording
+into the open page's session and screenshots it), `scripts/hot.py <tag>` (where the strain blows up first),
+`scripts/band.py` (waistband during the drape), `scripts/build_py.sh` + `scripts/py.sh` (build the module into
+`build/pymod` and run Python with it, while the server keeps the `.venv` copy loaded).
+
+### Body showing through the skinned game mesh (Retopo tab, `python/tailor_app/skin.py`)
+
+What game assets do, all three:
+- *Exact weights where the cloth touches* (as in "Robust Skin Weights Transfer via Weight Inpainting", SIGGRAPH Asia
+  2023): touching game vertices take the body weights interpolated at the closest point of the body surface, unsmoothed;
+  only loose cloth gets weights inpainted over the cloth (`loose_weights`) and smoothed.
+- *Skin offset*: the bind game mesh is pushed out to `PUSH` (8 mm) from the body along the SDF gradient.
+- *Body hidden under the clothes* (Unreal "clip with mask", Character Creator "hide inner mesh"): body vertices whose
+  normal ray hits the game mesh of the same limb within 15 cm (35 cm for the legs and crotch: an inner thigh sees a long
+  skirt beyond the other leg), or with the mesh within 3 cm outside, in every 10th frame of the recording, for one of two
+  versions of the game mesh (`hide_variants`): as in the game (skinned, recorded where the cloth swings more than 8 cm,
+  so a hem does not uncover a hidden shin) or the recorded simulation (it collides with the legs: a long skirt contains
+  the striding thigh that its skinning lets out through the front). Pinholes closed, 1.5 cm of skin kept along the
+  openings. Sent with the skin (`hide`, u8 per body vertex) and applied in the Retopo tab ("hide the body under the
+  clothes").
+
+Walk recording, shirt + skirt, 1297 game vertices: game vertices inside the body 63-84 per frame -> 11-23, the shirt ones
+all over hidden body (linear skinning squeezes any offset at the shoulder folds); the rest is the skinned skirt hem
+crossing a leg, simulated in the game (and the thighs under a long skirt are hidden). ~2900 of 18056 body vertices
+hidden (torso, upper arms, thighs to the knees); skinning takes 6-15 s (1300-2300 game vertices), most of it the mask
+(numpy ray casts).
+Tools: `tests/skin_hide.py` (re-skins the live server's recording, poke-through per frame), `scripts/mask_view.py
+skinned|both|current [restore]` (shows a mask in the open page without reloading it, cloth hidden, screenshots).
 
 ## Build
 
@@ -140,7 +213,7 @@ front: 61.5 cm / 0.6 = 102.5); the helpers in `unity.rs` / `poly.rs` / the latti
 (also automatic, debounced, when a garment / slider / spacing changes and a body is loaded), then in the 3D view the arranged garments
 around the body: colour per piece, double sided, "transparent", "wireframe", "seam guides" (thin yellow lines between the two particles
 of every seam pair: they are the gaps the solver will close). The 2D view has a **mesh** checkbox in its toolbar: the triangulation of
-every piece in pattern space. **M3 checks** box (all green with a body loaded):
+every piece in pattern space. **M3 checks** (`CHECKS.md`; all pass with a body loaded):
 - counts vs Unity fixtures: 7/7 presets identical;
 - min triangle angle (> 10 deg; Unity 13.2 on the worst preset) and every seam paired (pleat tack seams lose their shared particle);
 - initial penetration: fraction of garment vertices inside the rest SDF (1 cm), expect 0;
@@ -227,17 +300,17 @@ click or "Fit view"; pieces (light tint per garment, garments in separate rows),
 their index, seams as matching coloured highlights with a shared label `S<n>` on both edges (hover = both edges
 highlight and a tooltip shows both lengths and the difference), dashed fold lines, piece names, 10 cm scale bar, grid.
 
-The **M2 checks** box should be all green: all 7 presets valid at defaults (closed, CCW, no self-intersection);
+The **M2 checks** (`CHECKS.md`) should all pass: all 7 presets valid at defaults (closed, CCW, no self-intersection);
 seam mismatch max < 1 % (intentional ease listed separately); Unity fixtures 7/7 within 1e-3 cm; after loading a body,
 the fit line shows the bust / waist / hip used, the frame, and that the fitted garments are still valid.
 Known quirk (also in Unity): the sock outline crosses itself at height 42 cm (slider maximum).
 
 ## M1 (Body): what to check in the page
 
-Load a body in the **1 Tailor** tab; the **M1 checks** box (top of the side panel) fills in by itself and every line
-should be green: Rust LBS on identity matrices equals the package rest verts (< 1e-4 m), Rust LBS equals a float64
+Load a body in the **1 Tailor** tab; the **M1 checks** (`CHECKS.md`, `tailorChecks` in the console) run by themselves and
+every one should pass: Rust LBS on identity matrices equals the package rest verts (< 1e-4 m), Rust LBS equals a float64
 numpy LBS on a walk frame (< 1e-4 m), SDF sign (torso centre < 0, 0.5 m in front > 0), SDF bake time at 1 cm
-(< 1 s), girths waist / bust / hip present, every vertex has a body part. The last line (animation) turns green
+(< 1 s), girths waist / bust / hip present, every vertex has a body part. The animation check passes
 after you played a clip at (almost) the clip fps.
 
 - **Animate tab > Animation**: pick walk / dance, optionally "in place", Play / Pause, scrub with the frame slider.

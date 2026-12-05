@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import itertools
 import json
 import os
 import platform
@@ -54,6 +55,7 @@ from pydantic import BaseModel
 
 import tailor_rs
 
+from . import debug as debug_mod
 from . import soma_io
 
 WEB_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "web"))
@@ -67,6 +69,8 @@ _clips: dict[tuple, dict] = {}          # (job, clip, in_place) -> {"mats", "fps
 _sdfs: OrderedDict[tuple, object] = OrderedDict()  # LRU of baked grids
 _SDF_CACHE_MAX = 8
 _sdf_lock = threading.Lock()            # one bake at a time (each bake already uses all cores)
+_workers: list = []                     # live SimWorkers (one per /ws/sim connection), for the debug API
+_worker_ids = itertools.count(1)
 
 
 def get_entry(job: str) -> dict:
@@ -717,7 +721,7 @@ def make_simulation(req: GarmentsReq, params: Optional[dict] = None):
     ent = get_entry(req.job)
     sdf = ent["sdf8"]                                  # baked by get_shape() during the build
     floor_y = float(meta["shape"]["frame"]["floor_y"])
-    p = {"floor_y": floor_y}
+    p = {"floor_y": floor_y, "gpu": True}      # GPU solver (wgpu); the Rust side falls back to the CPU if unavailable
     p.update(params or {})
     sim = tailor_rs.Simulation(gs, sdf, json.dumps(p))
     return sim, {**meta, "floor_y": floor_y, "particles": sim.n_particles, "spacing": req.spacing}
@@ -815,6 +819,28 @@ class SimWorker(threading.Thread):
         self.stopping = False
         self.job = None
         self.rec = None                 # recording: {"clip", "in_place", "lead", "keys", "k", "sdf", "frames": [bytes]}
+        self.game = None                # live game cloth (skin.GameCloth) while the Retopo tab plays it
+        self.debug_id = next(_worker_ids)
+
+    def debug_summary(self) -> dict:
+        """State of this session for GET /api/debug/sim (runs on the worker thread)."""
+        r, g, sk = self.rec, self.game, getattr(self, "skin", None)
+        out = {"worker": self.debug_id, "job": self.job, "running": self.running, "max_fps": self.max_fps,
+               "particles": self.sim.n_particles if self.sim is not None else 0,
+               "garments": [x.preset for x in self.req.garments] if getattr(self, "req", None) else []}
+        if self.sim is not None:
+            out["frame"] = self.sim.frame
+            out["stats"] = self.sim.stats()
+            out["params"] = json.loads(self.sim.params_json())
+        if r is not None:
+            out["rec"] = {"clip": r["clip"], "in_place": r["in_place"], "key": r["k"], "keys": r["keys"],
+                          "frames": len(r["frames"]), "done": r["done"]}
+        if sk is not None:
+            out["skin"] = {"game_vertices": int(len(sk["sk"]["dev"])), "retopo_spacing": sk["retopo_spacing"],
+                           "current": sk["rec"] is r}
+        if g is not None:
+            out["game"] = {"clip": g.clip, "in_place": g.in_place, "frame": g.f, **g.info()}
+        return out
 
     # ---- called from the event loop
     def send(self, cmd: dict):
@@ -846,7 +872,13 @@ class SimWorker(threading.Thread):
 
     def _handle(self, c: dict):
         cmd = c.get("cmd")
+        if cmd == "_debug":                            # debug API (debug.py): code run on this thread
+            debug_mod.run_on_worker(self, c)
+            return
         try:
+            # anything that drives the high-res simulation (or changes the skin) ends the live game cloth
+            if cmd in ("init", "start", "reset", "step", "record", "rec_reset", "skin"):
+                self._game_stop()
             if cmd == "init":
                 self.running = False
                 req = GarmentsReq(job=c["job"], garments=[GarmentSpec(**g) for g in c["garments"]], spacing=c.get("spacing", 1.2),
@@ -882,7 +914,8 @@ class SimWorker(threading.Thread):
                 self._publish()
                 self._stats()
             elif cmd == "record":
-                self._rec_start(c["clip"], _flag(c.get("in_place", True)), float(c.get("seconds", self.REC_SECONDS)))
+                self._rec_start(c["clip"], _flag(c.get("in_place", True)), float(c.get("seconds", self.REC_SECONDS)),
+                                _flag(c["layers"]) if "layers" in c else None)
             elif cmd == "rec_stop":
                 if self.rec is not None and not self.rec["done"]:
                     self._rec_finish(stopped=True)
@@ -896,8 +929,13 @@ class SimWorker(threading.Thread):
                 self.msgs.append({"type": "rec", "state": "reset"})
             elif cmd == "skin":
                 self._skin(float(c.get("retopo_spacing", 2.5)))
-            elif cmd == "game_sim":
-                self._game_sim(c)
+            elif cmd == "game_start":
+                self._game_start(c)
+            elif cmd == "game_params":
+                if getattr(self, "game", None) is not None:
+                    self.game.set_weights(*self._game_weights(c))
+            elif cmd == "game_stop":
+                self._game_stop()
             elif cmd == "rec_frame":
                 r = self.rec
                 if r is not None and r["frames"]:
@@ -912,6 +950,8 @@ class SimWorker(threading.Thread):
                 if p:
                     self.sim.set_params(json.dumps(p))
                 self.msgs.append({"type": "params", "params": json.loads(self.sim.params_json())})
+            elif cmd != "init":
+                raise ValueError("unknown command (is the server older than the page? restart it)")
         except Exception as e:  # report to the client, keep the session alive
             self.running = False
             detail = getattr(e, "detail", None) or str(e)
@@ -923,14 +963,33 @@ class SimWorker(threading.Thread):
     REC_CELL = 0.015        # body SDF per key (m): coarse is enough to see what moves, and fast
     REC_SECONDS = 3.0       # default clip length recorded (CPU solver: keep it short)
 
-    def _rec_start(self, clip: str, in_place: bool, seconds: float):
+    BODY_LAYERS = True      # collision locality: each particle collides with the body parts that matter for it
+    SKIRTS = ("skirt", "pleated")
+
+    def body_layers(self, x0: np.ndarray) -> np.ndarray:
+        """Collision layer per particle (tailor_body::layers) from where the drape rests on the rest pose: skirts collide with
+        the legs bridged by their hull (never pulled between the legs, hands ignored); cloth resting on an arm collides with
+        the arms only; everything else with the body without the arms (a torso panel is not pinched / wrapped by an arm)."""
+        ent = get_entry(self.job)
+        parts = np.asarray(ent["body"].parts())
+        p = parts[nearest_vertex(x0, ent["pkg"]["verts"])]
+        layers = np.where((p >= 1) & (p <= 4), 3, 1).astype(np.uint8)
+        gid = np.asarray(build_cached(self.req)[0].garment_ids())
+        for g, spec in enumerate(self.req.garments):
+            if spec.preset in self.SKIRTS:
+                layers[gid == g] = 2
+        return layers
+
+    def _rec_start(self, clip: str, in_place: bool, seconds: float, layers: Optional[bool] = None):
         mats = get_clip(self.job, clip, in_place)["mats"]
         fps = get_clip(self.job, clip, in_place)["fps"]
         n = max(1, min(len(mats), int(round(seconds * fps))))
         self.running = False
+        use_layers = self.BODY_LAYERS if layers is None else layers
+        self.sim.set_body_layers(self.body_layers(np.asarray(self.sim.positions())) if use_layers else None)
         self.rec = {"x0": np.array(self.sim.positions(), dtype=np.float32),   # drape on the rest pose
                     "clip": clip, "in_place": in_place, "lead": self.LEAD_KEYS, "keys": self.LEAD_KEYS + n,
-                    "k": 0, "sdf": None, "frames": [], "done": False, "t0": time.perf_counter(),
+                    "k": 0, "sdf": None, "frames": [], "done": False, "t0": time.perf_counter(), "layers": use_layers,
                     "fps": get_clip(self.job, clip, in_place)["fps"], "start_phase": self.sim.phase}
         self.msgs.append({"type": "rec", "state": "start", "clip": clip, "in_place": in_place, "keys": self.rec["keys"],
                           "lead": self.LEAD_KEYS, "frames": n, "phase": self.sim.phase})
@@ -954,12 +1013,13 @@ class SimWorker(threading.Thread):
         r = self.rec
         t0 = time.perf_counter()
         body = get_entry(self.job)["body"]
+        bake = body.bake_layers if r.get("layers") else body.bake_sdf
         if r["sdf"] is None:
             r["pose"] = self._key_pose(0)
-            r["sdf"] = body.bake_sdf(r["pose"], self.REC_CELL, 0.05)
+            r["sdf"] = bake(r["pose"], self.REC_CELL, 0.05)
             r["near"] = nearest_vertex(r["x0"], r["pose"])      # body vertex under each particle (carry by friction)
         pose = self._key_pose(r["k"] + 1)
-        nxt = body.bake_sdf(pose, self.REC_CELL, 0.05)
+        nxt = bake(pose, self.REC_CELL, 0.05)
         self.sim.set_body_velocity(((pose - r["pose"]) * r["fps"])[r["near"]].astype(np.float32))
         r["pose"] = pose
         bake_ms = (time.perf_counter() - t0) * 1000
@@ -990,7 +1050,8 @@ class SimWorker(threading.Thread):
         gs, _ = build_cached(self.req)
         rt = rt_mod.build(gs, retopo_spacing)
         mats = get_clip(self.job, r["clip"], r["in_place"])["mats"]
-        sk = skin_mod.skin_retopo(rt, r["x0"], r["frames"], mats, get_entry(self.job)["pkg"], nearest_vertex)
+        ent = get_entry(self.job)
+        sk = skin_mod.skin_retopo(rt, r["x0"], r["frames"], mats, ent["pkg"], nearest_vertex, ent["sdf8"], ent["body"])
         self.skin = {"rt": rt, "sk": sk, "rec": r, "retopo_spacing": retopo_spacing}
         token = _store_blob("skin", None)
         extra = {"token": token, "clip": r["clip"], "in_place": r["in_place"], "fps": r["fps"],
@@ -1000,26 +1061,71 @@ class SimWorker(threading.Thread):
         msg["type"] = "skin"
         self.msgs.append(msg)
 
-    def _game_sim(self, c: dict):
-        """Engine-style cloth on the game mesh: skinned vertices pinned, the others simulated within max distance."""
+    # ---- live game cloth (Retopo tab): engine-style cloth on the game mesh, looping a clip in real time
+    GAME_FLAG = 0x40000000          # binary frame header: GAME_FLAG | clip frame, then u32 M, f32 pos[M*3] (no strain)
+
+    def _game_weights(self, c: dict):
+        from . import skin as skin_mod
+        sk = self.skin["sk"]
+        return (skin_mod.sim_weight(sk["dev"], float(c.get("lo_cm", 2)) / 100, float(c.get("hi_cm", 6)) / 100),
+                float(c.get("max_dist_cm", 10)) / 100)
+
+    def _game_start(self, c: dict):
+        """Start (or restart on another clip) the live game cloth with the current skin."""
         from . import skin as skin_mod
         g = getattr(self, "skin", None)
         if g is None or g["rec"] is not self.rec:
             raise ValueError("skin to body first")
+        if self.game is not None:
+            self.game.close()
+            self.game = None
+        self.running = False
+        clip, in_place = c["clip"], _flag(c.get("in_place", False))
+        ck = get_clip(self.job, clip, in_place)
         t0 = time.perf_counter()
-        sk, r = g["sk"], g["rec"]
-        w = skin_mod.sim_weight(sk["dev"], float(c.get("lo_cm", 2)) / 100, float(c.get("hi_cm", 6)) / 100)
-        mats = get_clip(self.job, r["clip"], r["in_place"])["mats"]
-        prog = lambda f, F: self.msgs.append({"type": "game_sim", "state": "progress", "frame": f, "frames": F})
         gs, _ = build_cached(self.req)
-        pos, info = skin_mod.game_sim(gs, g["rt"], sk, w, mats, r["fps"], get_entry(self.job)["body"],
-                                      float(c.get("max_dist_cm", 10)) / 100, progress=prog)
-        hdr = {"mcount": int(pos.shape[1]), "frames": int(pos.shape[0]), "ms": (time.perf_counter() - t0) * 1000,
-               "retopo_spacing": g["retopo_spacing"], **info}
-        hb = json.dumps(hdr).encode()
-        hb += b" " * (-len(hb) % 4)
-        token = _store_blob("game", struct.pack("<I", len(hb)) + hb + np.ascontiguousarray(pos, "<f4").tobytes())
-        self.msgs.append({"type": "game_sim", "state": "done", "token": token, **hdr})
+        w, md = self._game_weights(c)
+        self.game = skin_mod.GameCloth(gs, g["rt"], g["sk"], ck["mats"], ck["fps"], get_entry(self.job)["body"], w, md)
+        self.game.clip, self.game.in_place = clip, in_place
+        self._game_next = time.perf_counter()
+        self._game_stats_t = 0.0
+        self._game_n = 0
+        self._game_t0 = time.perf_counter()
+        self._game_publish()
+        self.msgs.append({"type": "game", "state": "start", "clip": clip, "in_place": in_place,
+                          "setup_ms": (time.perf_counter() - t0) * 1000, **self.game.info()})
+
+    def _game_stop(self):
+        if getattr(self, "game", None) is None:
+            return
+        self.game.close()
+        self.game = None
+        self._publish()                               # the high-res cloth view gets its positions back
+        self.msgs.append({"type": "game", "state": "stopped"})
+
+    def _game_publish(self):
+        gm = self.game
+        pos = gm.positions()
+        self._seq += 1
+        self.latest = (self._seq, struct.pack("<II", self.GAME_FLAG | gm.f, len(pos)) + np.ascontiguousarray(pos, "<f4").tobytes())
+
+    def _game_step(self):
+        """One clip frame of the live game cloth, paced at the clip fps (slower while the body SDFs of the first loop bake)."""
+        gm = self.game
+        now = time.perf_counter()
+        if now < self._game_next:
+            time.sleep(min(self._game_next - now, 0.005))
+            return
+        gm.step()
+        self._game_publish()
+        self._game_n += 1
+        now = time.perf_counter()
+        # real time: the next frame is due one clip frame later; behind schedule -> no catching up (no bursts)
+        self._game_next = max(self._game_next + 1.0 / gm.fps, now)
+        if now >= self._game_stats_t:
+            fps = self._game_n / max(now - self._game_t0, 1e-6)
+            self._game_n, self._game_t0, self._game_stats_t = 0, now, now + self.STATS_DT
+            self.msgs.append({"type": "game", "state": "stats", "fps": fps, "clip_fps": gm.fps, **gm.info()})
 
     def _rec_finish(self, stopped: bool, analyse: bool = True):
         r = self.rec
@@ -1042,7 +1148,7 @@ class SimWorker(threading.Thread):
         next_pub = next_stats = 0.0
         while not self.stopping:
             recording = self.sim is not None and self.rec is not None and not self.rec["done"]
-            active = self.sim is not None and (self.running or recording)
+            active = self.sim is not None and (self.running or recording or self.game is not None)
             try:
                 c = self.cmds.get(timeout=0 if active else 0.1)
             except self._queue.Empty:
@@ -1063,6 +1169,16 @@ class SimWorker(threading.Thread):
                     traceback.print_exc()
                     self.rec["done"] = True
                     self.msgs.append({"type": "error", "message": f"record: {e}"})
+                continue
+            if self.game is not None:
+                try:
+                    self._game_step()
+                except Exception as e:
+                    import traceback
+                    traceback.print_exc()
+                    self.game.close()
+                    self.game = None
+                    self.msgs.append({"type": "error", "message": f"game_start: {e}"})
                 continue
             if self.sim is None or not self.running:
                 continue
@@ -1088,10 +1204,14 @@ async def ws_sim(ws: WebSocket):
     {cmd: "pause"}, {cmd: "reset"}, {cmd: "step", n}, {cmd: "params", params: {...}} (SimParams fields: substeps,
     bend_scale, friction_scale, gravity_scale, self_collision, slow_motion, ..., max_fps).
     Server -> client: binary frames `uint32 frame, uint32 n, float32 pos[n*3], float32 strain[n]` at ~30 fps and JSON
-    {type: "ready" | "stats" | "params" | "error", ...} (stats ~2 per second)."""
+    {type: "ready" | "stats" | "params" | "error", ...} (stats ~2 per second).
+    Live game cloth (after "skin"): {cmd: "game_start", clip, in_place, lo_cm, hi_cm, max_dist_cm}, {cmd: "game_params",
+    lo_cm, hi_cm, max_dist_cm}, {cmd: "game_stop"}; frames `uint32 0x40000000 | clip_frame, uint32 m, float32 pos[m*3]`
+    (game mesh, no strain) and JSON {type: "game", state: "start" | "stats" | "stopped", ...}."""
     await ws.accept()
     worker = SimWorker()
     worker.start()
+    _workers.append(worker)
 
     async def pump():
         seq = 0
@@ -1118,6 +1238,8 @@ async def ws_sim(ws: WebSocket):
     finally:
         task.cancel()
         worker.stop()
+        if worker in _workers:
+            _workers.remove(worker)
 
 
 @app.get("/api/m4check")
@@ -1154,7 +1276,7 @@ _blob_n = 0
 
 
 def _store_blob(kind: str, data, token: str | None = None) -> str:
-    """Keep one result per kind ("skin", "game"; a few MB each) for GET /api/skin/{token}. data=None only reserves a token."""
+    """Keep one result per kind ("skin"; a few MB) for GET /api/skin/{token}. data=None only reserves a token."""
     global _blob_n
     with _lock:
         if token is None:
@@ -1175,6 +1297,10 @@ def skin_route(token: str):
     if b is None:
         raise HTTPException(404, "unknown skin token (skin again)")
     return Response(b, media_type="application/octet-stream")
+
+
+# ------------------------------------------------------------------------------------------------ debug API (curl)
+debug_mod.install(app, _workers, __name__)
 
 
 @app.get("/")

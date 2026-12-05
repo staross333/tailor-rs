@@ -38,24 +38,29 @@ sk = [m for m in msgs() if m.get("type") == "skin"][0]
 print({k: (round(v, 3) if isinstance(v, float) else v) for k, v in sk.items()})
 b = server._skins[sk["token"]]
 print("payload", len(b) / 1e6, "MB")
-t0 = time.perf_counter()
-w._handle({"cmd": "game_sim", "lo_cm": 2, "hi_cm": 6, "max_dist_cm": 10})
-gm = [m for m in msgs() if m.get("type") == "game_sim" and m["state"] == "done"][0]
-print(f"game sim {time.perf_counter() - t0:.1f} s:", gm)
 import numpy as np
-gb = server._skins[gm["token"]]
-hl = struct.unpack("<I", gb[:4])[0]
-pos = np.frombuffer(gb[4 + hl:], "<f4").reshape(gm["frames"], gm["mcount"], 3)
-skn = w.skin["sk"]["skinned"]
-d = np.linalg.norm(pos - skn, axis=2)
-print(f"game cloth vs skinned: median {np.median(d) * 100:.2f} cm, p95 {np.percentile(d, 95) * 100:.1f} cm, max {d.max() * 100:.1f} cm, "
-      f"nan {np.isnan(pos).any()}")
-body = server.get_entry(JOB)["body"]
-mats = server.get_clip(JOB, CLIP, True)["mats"]
-f = gm["frames"] - 1
-sdf = body.bake_sdf(body.pose(mats[f]), 0.008, 0.05)
-inside = np.asarray(sdf.sample(pos[f])) < 0
-print(f"last frame: {inside.mean() * 100:.2f}% of game vertices inside the body")
-w._handle({"cmd": "rec_frame", "f": 3})
+
+# live game cloth: two loops of the clip (the first one bakes the body fields), timed per clip frame
+t0 = time.perf_counter()
+w._handle({"cmd": "game_start", "clip": CLIP, "in_place": True, "lo_cm": 2, "hi_cm": 6, "max_dist_cm": 10})
+st = [m for m in msgs() if m.get("type") == "game"][0]
+print(f"game start {time.perf_counter() - t0:.2f} s:", {k: (round(v, 3) if isinstance(v, float) else v) for k, v in st.items()})
+gm = w.game
+F = gm.F
+for loop in range(2):
+    t0 = time.perf_counter()
+    for _ in range(F):
+        gm.step()
+        w._game_publish()
+    dt = time.perf_counter() - t0
+    print(f"loop {loop}: {F} clip frames in {dt:.2f} s = {dt / F * 1000:.1f} ms/clip frame "
+          f"({F / dt:.0f} fps, clip {gm.fps} fps) · {gm.info()}")
 seq, data = w.latest
-print("rec_frame header", hex(struct.unpack("<I", data[:4])[0]))
+hdr, m = struct.unpack("<II", data[:8])
+pos = np.frombuffer(data[8:], "<f4").reshape(m, 3)
+print(f"frame header {hex(hdr)}, {m} game vertices, nan {np.isnan(pos).any()}")
+d = np.linalg.norm(pos - gm.S[gm.f], axis=1)
+print(f"game cloth vs skinned (last frame): median {np.median(d) * 100:.2f} cm, p95 {np.percentile(d, 95) * 100:.1f} cm, "
+      f"max {d.max() * 100:.1f} cm")
+w._handle({"cmd": "game_stop"})
+print("stopped:", [m["state"] for m in msgs() if m.get("type") == "game"], "game", w.game)
