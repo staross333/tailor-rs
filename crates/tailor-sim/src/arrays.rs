@@ -111,6 +111,16 @@ pub struct SolverArrays {
     pub anchor_a: Vec<Vec3>,
     pub anchor_b: Vec<Vec3>,
     pub max_dist: Vec<f32>,
+    /// strain limiting (`Simulation::set_strain_limits`): per particle CSR over its fabric edges, (other particle, longest
+    /// allowed length). `sl_start` empty = off. `sl_delta` = scratch of the Jacobi pass.
+    pub sl_start: Vec<u32>,
+    pub sl_list: Vec<(u32, f32)>,
+    pub sl_delta: Vec<Vec3>,
+    /// per particle 0..1: on the body (within 2 cm, fading out at 5 cm) at the last collision; the displacement bound
+    /// follows the body motion that much (`vertex_pass`)
+    pub on_body: Vec<f32>,
+    /// mean of `body_vel`: the motion of the whole body (root motion), which all the cloth follows
+    pub body_vel_mean: Vec3,
     pub bound: Vec<f32>,
     pub impulse: Vec<Vec3>,
     pub corner_w: Vec<Vec4>,
@@ -449,6 +459,11 @@ impl SolverArrays {
             anchor_a: Vec::new(),
             anchor_b: Vec::new(),
             max_dist: Vec::new(),
+            sl_start: Vec::new(),
+            sl_list: Vec::new(),
+            sl_delta: Vec::new(),
+            on_body: vec![0.0; n],
+            body_vel_mean: Vec3::ZERO,
             bound: vec![0.0; n],
             impulse: vec![Vec3::ZERO; n * k],
             corner_w: vec![Vec4::ZERO; n * k],

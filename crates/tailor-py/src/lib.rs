@@ -171,14 +171,26 @@ impl PySdfGrid {
     }
 
     /// Trilinear samples at points (N,3) -> (N,) float32.
+    /// `layer`: collision layer of a layered grid (`Body.bake_layers`), the solver's trilinear sample.
+    #[pyo3(signature = (points, layer=0))]
     fn sample<'py>(
         &self,
         py: Python<'py>,
         points: PyArrayLike2<'py, f32, AllowTypeChange>,
+        layer: usize,
     ) -> PyResult<Bound<'py, PyArray1<f32>>> {
         let p = positions_from(&points)?;
-        let out: Vec<f32> = p.iter().map(|&q| self.inner.sample(q)).collect();
+        let out: Vec<f32> = if layer == 0 {
+            p.iter().map(|&q| self.inner.sample(q)).collect()
+        } else {
+            p.iter().map(|&q| tailor_sim::solver::sample_grad_layer(&self.inner, q, layer).0).collect()
+        };
         Ok(out.into_pyarray(py))
+    }
+
+    #[getter]
+    fn layers(&self) -> usize {
+        self.inner.layers()
     }
 
     /// Gradients at points (N,3) -> (N,3) float32.
@@ -293,6 +305,22 @@ impl PyBody {
         }
         let t0 = std::time::Instant::now();
         let g = py.detach(|| self.inner.bake_sdf(&p, cell, pad));
+        Ok(PySdfGrid { inner: std::sync::Arc::new(g), bake_ms: t0.elapsed().as_secs_f64() * 1000.0 })
+    }
+
+    /// Collision layers of the posed mesh `pos` (V,3) stacked in one grid: 0 full body, 1 no arms, 2 skirt (legs
+    /// bridged by their convex hull per height), 3 arms only. `sample` reads layer 0.
+    #[pyo3(signature = (pos, cell=0.015, pad=0.05))]
+    fn bake_layers<'py>(&self, py: Python<'py>, pos: PyArrayLike2<'py, f32, AllowTypeChange>, cell: f32, pad: f32) -> PyResult<PySdfGrid> {
+        let p = positions_from(&pos)?;
+        if p.len() != self.inner.vertex_count() {
+            return Err(PyValueError::new_err("pos has the wrong vertex count"));
+        }
+        if !(cell > 0.0) {
+            return Err(PyValueError::new_err("cell must be > 0"));
+        }
+        let t0 = std::time::Instant::now();
+        let g = py.detach(|| self.inner.bake_layers(&p, cell, pad));
         Ok(PySdfGrid { inner: std::sync::Arc::new(g), bake_ms: t0.elapsed().as_secs_f64() * 1000.0 })
     }
 
@@ -1078,6 +1106,21 @@ impl PySimulation {
     #[pyo3(signature = (a, b=None, t0=0.0, t1=0.0))]
     fn set_body(&mut self, a: PyRef<'_, PySdfGrid>, b: Option<PyRef<'_, PySdfGrid>>, t0: f32, t1: f32) {
         self.sim.set_body(a.inner.clone(), b.map(|g| g.inner.clone()), t0, t1);
+    }
+
+    /// Body collision layer per particle (N,) uint8 (0 full body, 1 no arms, 2 skirt hull, 3 arms only), read from
+    /// layered grids (`Body.bake_layers`). None = all 0.
+    #[pyo3(signature = (layers=None))]
+    fn set_body_layers(&mut self, layers: Option<numpy::PyReadonlyArray1<'_, u8>>) -> PyResult<()> {
+        let l: Vec<u8> = match layers {
+            Some(a) => a.as_slice().map_err(|e| PyValueError::new_err(e.to_string()))?.to_vec(),
+            None => Vec::new(),
+        };
+        self.sim.set_body_layers(&l).map_err(verr)
+    }
+
+    fn body_layers<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u8>> {
+        self.sim.body_layers().into_pyarray(py)
     }
 
     /// (N,3) float32 particle positions (all garments concatenated, same order as the `GarmentSet`).

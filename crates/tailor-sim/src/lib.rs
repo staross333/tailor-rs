@@ -6,6 +6,7 @@
 //! only atomics are `min` operations (order independent).
 
 pub mod arrays;
+pub mod gpu;
 pub mod solver;
 
 use arrays::{SolverArrays, SolverInput};
@@ -79,6 +80,37 @@ pub struct SimParams {
     pub floor_y: f32,
     /// keep the solver normals at (0, 0, -1) (reproduces a reference run that did not update them)
     pub fixed_normals: bool,
+    /// run the solver on the GPU (wgpu); falls back to the CPU if no usable adapter. The CPU path is deterministic.
+    pub gpu: bool,
+    /// seam repair (animated body, live phase): a seam pair split by a limb (the line between the two particles goes
+    /// through the body, or they are pinched on opposite sides of it) gets its region out of body collision and the
+    /// seam pulls it back together at `seam_repair_speed`; released once closed and not deep in the body
+    pub seam_repair: bool,
+    /// m/s: how fast a trapped seam closes (capped seam correction)
+    pub seam_repair_speed: f32,
+    /// m: cloth around a trapped seam pair (geodesic, along the fabric) that ignores the body too
+    pub seam_repair_radius: f32,
+    /// collision layers (`Simulation::set_body_layers`): cloth on the arms (layer 3) and cloth of the other layers do not
+    /// collide with each other. They are pushed by different body parts, so they would be pushed through each other
+    /// where an arm presses its sleeve against the torso panel (a pinch) and the contacts would fight the body.
+    pub layer_split: bool,
+    /// tangle release (mesh integrity first): overstretched fabric leaves the cloth-cloth contacts (see
+    /// `Simulation::update_tangle_release`), from `tangle_strain` until it relaxes under `tangle_relax`, with the cloth
+    /// within `tangle_radius` (m, along the fabric)
+    pub tangle_release: bool,
+    pub tangle_strain: f32,
+    pub tangle_relax: f32,
+    pub tangle_radius: f32,
+    /// strain limiting (Provot): no fabric edge longer than (1 + limit) x its rest length; 0 = off
+    pub strain_limit: f32,
+    /// the same for interfaced pieces (waistbands, collars, cuffs: piece names with band / collar / cuff), which hold
+    /// the garment up and barely stretch
+    pub band_strain_limit: f32,
+    /// strain limiting passes per substep (Jacobi, averaged per particle: more passes = closer to the limit)
+    pub strain_iters: usize,
+    /// share of the body's root motion the air moves along with (air drag is relative to it), like Unity Cloth
+    /// `worldVelocityScale` / Chaos inertia scale: without it walking forward lifts the back panel off the body (no wake)
+    pub drag_root_follow: f32,
 }
 
 impl Default for SimParams {
@@ -112,11 +144,30 @@ impl Default for SimParams {
             wind: [0.0; 3],
             floor_y: 0.0,
             fixed_normals: false,
+            gpu: false,
+            seam_repair: true,
+            seam_repair_speed: 1.0,
+            seam_repair_radius: 0.03,
+            layer_split: true,
+            tangle_release: true,
+            tangle_strain: 0.35,
+            tangle_relax: 0.15,
+            tangle_radius: 0.02,
+            strain_limit: 0.15,
+            band_strain_limit: 0.03,
+            strain_iters: 2,
+            drag_root_follow: 0.7,
         }
     }
 }
 
 impl SimParams {
+    /// The Unity studio solver exactly (the reference tests): without the additions of tailor-rs (strain limiting,
+    /// tangle release, seam repair).
+    pub fn unity_reference() -> Self {
+        SimParams { strain_limit: 0.0, band_strain_limit: 0.0, tangle_release: false, seam_repair: false, ..Default::default() }
+    }
+
     /// PatternStudio.ApplySubsteps: finer meshes need proportionally more substeps (Gauss-Seidel convergence per substep).
     pub fn auto_substeps(spacing_cm: f32) -> usize {
         (30.0 * (1.2 / spacing_cm.max(0.1)).max(1.0)).ceil() as usize
@@ -156,6 +207,15 @@ pub struct SimStats {
     pub contacts: usize,
     pub substeps: usize,
     pub blocks: usize,
+    /// "gpu" or "cpu"
+    pub backend: String,
+    /// GPU adapter, or why the GPU is not used ("" = not requested)
+    pub gpu_info: String,
+    /// seam pairs being repaired (split by a limb) / particles out of body collision for it
+    pub seam_repair: usize,
+    pub seam_repair_particles: usize,
+    /// particles out of the cloth contacts (tangle release)
+    pub tangle_released: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +248,23 @@ pub struct Simulation {
     last_ms: f32,
     sum_ms: f64,
     applied_bend_scale: f32,
+    gpu: Option<gpu::GpuSolver>,
+    gpu_error: Option<String>,
+    /// the CPU state changed (reset, positions, anchors): push it before the next GPU frame
+    gpu_dirty: bool,
+    /// seam repair: per seam pair "split by a limb, being closed"; fabric adjacency (CSR start, (neighbour, rest));
+    /// the per particle flags (`plane` BODY_OFF bit) changed -> upload
+    repair: Vec<bool>,
+    /// per seam gap when the animated body started (trigger / release are relative to it); empty = not animated
+    repair_base: Vec<f32>,
+    repair_adj: (Vec<u32>, Vec<(u32, f32)>),
+    plane_dirty: bool,
+    /// tangle release: per particle "overstretched, out of the cloth contacts" (with hysteresis)
+    tangle: Vec<bool>,
+    /// per particle: on an interfaced piece (band / collar / cuff), strain limit `band_strain_limit`
+    stiff: Vec<bool>,
+    /// (strain_limit, band_strain_limit) the strain limit arrays were built with
+    applied_limits: (f32, f32),
 }
 
 impl Simulation {
@@ -210,8 +287,18 @@ impl Simulation {
         let membrane = params.membrane;
         let mut ranges = Vec::new();
         let mut crease = Vec::with_capacity(n);
+        let mut stiff = Vec::with_capacity(n);
         let (mut vo, mut to, mut po) = (0usize, 0usize, 0i32);
         for g in garments {
+            let stiff_piece: Vec<bool> = g
+                .piece_names
+                .iter()
+                .map(|s| {
+                    let s = s.to_lowercase();
+                    s.contains("band") || s.contains("collar") || s.contains("cuff")
+                })
+                .collect();
+            stiff.extend(g.piece.iter().map(|&p| stiff_piece.get(p as usize).copied().unwrap_or(false)));
             let fab = &g.fabric;
             let drag = 0.6 * fab.air_drag / fab.density_kg_m2().max(0.02);
             let mut max_piece = 0i32;
@@ -281,10 +368,44 @@ impl Simulation {
             last_ms: 0.0,
             sum_ms: 0.0,
             applied_bend_scale: 1.0,
+            gpu: None,
+            gpu_error: None,
+            gpu_dirty: false,
+            repair: vec![false; inp.seams.len()],
+            repair_base: Vec::new(),
+            repair_adj: (Vec::new(), Vec::new()),
+            plane_dirty: false,
+            tangle: Vec::new(),
+            stiff,
+            applied_limits: (-1.0, -1.0),
         };
+        sim.apply_strain_limits();
         sim.apply_bend_scale();
         sim.refresh_normals();
+        sim.ensure_gpu();
         Ok(sim)
+    }
+
+    /// Create the GPU solver if requested and not there yet (once: a failure is remembered, the CPU is used).
+    fn ensure_gpu(&mut self) {
+        if self.params.gpu && self.gpu.is_none() && self.gpu_error.is_none() {
+            match gpu::GpuSolver::new(&self.arr) {
+                Ok(mut g) => {
+                    g.upload_strain(&self.arr);
+                    self.gpu = Some(g);
+                    self.gpu_dirty = true;
+                }
+                Err(e) => {
+                    eprintln!("tailor-sim: GPU solver unavailable, using the CPU: {e}");
+                    self.gpu_error = Some(e);
+                }
+            }
+        }
+    }
+
+    /// The solver backend in use.
+    pub fn using_gpu(&self) -> bool {
+        self.params.gpu && self.gpu.is_some()
     }
 
     fn apply_bend_scale(&mut self) {
@@ -293,20 +414,73 @@ impl Simulation {
             *c = *c0 / s;
         }
         self.applied_bend_scale = self.params.bend_scale;
+        if let Some(g) = &self.gpu {
+            g.upload_constraints(&self.arr);
+        }
+    }
+
+    /// Build the strain limit lists (per particle, its fabric edges with their longest allowed length) from the params.
+    fn apply_strain_limits(&mut self) {
+        let (lim, band) = (self.params.strain_limit, self.params.band_strain_limit);
+        self.applied_limits = (lim, band);
+        let a = &mut self.arr;
+        a.sl_start.clear();
+        a.sl_list.clear();
+        if lim > 0.0 || band > 0.0 {
+            let n = a.n;
+            let of = |i: usize| {
+                let l = if self.stiff.get(i).copied().unwrap_or(false) { band } else { lim };
+                if l > 0.0 { l } else { f32::MAX }
+            };
+            let mut deg = vec![0u32; n + 1];
+            for e in &a.stretch_idx {
+                deg[e[0] as usize] += 1;
+                deg[e[1] as usize] += 1;
+            }
+            a.sl_start = vec![0u32; n + 1];
+            for i in 0..n {
+                a.sl_start[i + 1] = a.sl_start[i] + deg[i];
+            }
+            let mut fill = a.sl_start.clone();
+            a.sl_list = vec![(0u32, 0f32); a.sl_start[n] as usize];
+            for (c, e) in a.stretch_idx.iter().enumerate() {
+                let (i, j) = (e[0] as usize, e[1] as usize);
+                let l = of(i).min(of(j));
+                let lmax = if l < f32::MAX { a.stretch_rest[c] * (1.0 + l) } else { f32::MAX };
+                for (u, v) in [(i, j), (j, i)] {
+                    a.sl_list[fill[u] as usize] = (v as u32, lmax);
+                    fill[u] += 1;
+                }
+            }
+        }
+        if let Some(g) = self.gpu.as_mut() {
+            g.upload_strain(&self.arr);
+        }
     }
 
     fn refresh_normals(&mut self) {
-        if !self.params.fixed_normals {
+        if !self.params.fixed_normals && !self.using_gpu() {
             solver::update_normals(&mut self.arr, &self.crease);
         }
     }
 
-    /// Replace the parameters (live). Bending scale is applied to the constraints immediately.
+    /// Replace the parameters (live). Bending scale is applied to the constraints immediately; `gpu` switches the
+    /// backend (the state carries over).
     pub fn set_params(&mut self, p: SimParams) {
         let rescale = (p.bend_scale - self.applied_bend_scale).abs() > 1e-9;
+        let was_gpu = self.using_gpu();
         self.params = p;
+        self.ensure_gpu();
         if rescale {
             self.apply_bend_scale();
+        }
+        if (self.params.strain_limit, self.params.band_strain_limit) != self.applied_limits {
+            self.apply_strain_limits();
+        }
+        if was_gpu != self.using_gpu() {
+            // the mirror is current after every step(): CPU -> GPU uploads it, GPU -> CPU needs normals
+            self.gpu_dirty = true;
+            self.refresh_normals();
         }
     }
 
@@ -324,7 +498,21 @@ impl Simulation {
         self.frame = 0;
         self.last_ms = 0.0;
         self.sum_ms = 0.0;
+        self.gpu_dirty = true;
+        self.clear_repair();
         self.refresh_normals();
+    }
+
+    fn clear_repair(&mut self) {
+        if self.tangle.iter().any(|&t| t) {
+            self.tangle.iter_mut().for_each(|t| *t = false);
+            self.flag_region(&[], 0.0, solver::NO_CONTACT);
+        }
+        self.repair_base.clear();
+        if self.repair.iter().any(|&r| r) || self.arr.plane.iter().any(|&p| p & solver::BODY_OFF != 0) {
+            self.repair.iter_mut().for_each(|r| *r = false);
+            self.set_body_off(&[]);
+        }
     }
 
     /// Put the cloth at `x` at rest (no velocity), keeping the phase (e.g. back to the drape after a recording).
@@ -336,6 +524,8 @@ impl Simulation {
         self.arr.x_prev.copy_from_slice(x);
         self.arr.xq.copy_from_slice(x);
         self.arr.v.iter_mut().for_each(|v| *v = Vec3::ZERO);
+        self.gpu_dirty = true;
+        self.clear_repair();
         self.refresh_normals();
         Ok(())
     }
@@ -370,6 +560,7 @@ impl Simulation {
         }
         self.arr.body_vel.clear();
         self.arr.body_vel.extend_from_slice(v);
+        self.arr.body_vel_mean = if v.is_empty() { Vec3::ZERO } else { v.iter().copied().sum::<Vec3>() / v.len() as f32 };
         Ok(())
     }
 
@@ -382,6 +573,7 @@ impl Simulation {
             self.arr.anchor_b.clear();
             self.arr.max_dist.clear();
             self.arr.w.copy_from_slice(&self.w0);
+            self.gpu_dirty = true;
             return Ok(());
         }
         if a.len() != n || b.len() != n || max_dist.len() != n {
@@ -390,10 +582,33 @@ impl Simulation {
         self.arr.anchor_a = a.to_vec();
         self.arr.anchor_b = b.to_vec();
         self.arr.max_dist = max_dist.to_vec();
+        let mut changed = false;
         for i in 0..n {
-            self.arr.w[i] = if max_dist[i] <= 0.0 { 0.0 } else { self.w0[i] };
+            let w = if max_dist[i] <= 0.0 { 0.0 } else { self.w0[i] };
+            changed |= w != self.arr.w[i];
+            self.arr.w[i] = w;
         }
+        // inverse masses live in the GPU positions (w): push the state only when they change (anchors move every frame)
+        self.gpu_dirty |= changed;
         Ok(())
+    }
+
+    /// Body collision layer per particle (`tailor_body::layers`: 0 full body, 1 no arms, 2 skirt hull, 3 arms only),
+    /// used with layered body grids (`Body::bake_layers`); a single-layer grid is layer 0 for everybody. Empty = all 0.
+    pub fn set_body_layers(&mut self, layers: &[u8]) -> Result<(), String> {
+        if !layers.is_empty() && layers.len() != self.arr.n {
+            return Err(format!("{} layers for {} particles", layers.len(), self.arr.n));
+        }
+        for (i, p) in self.arr.plane.iter_mut().enumerate() {
+            let l = layers.get(i).copied().unwrap_or(0).min(3);
+            *p = (*p & !solver::LAYER_MASK) | (l << solver::LAYER_SHIFT);
+        }
+        self.plane_dirty = true;
+        Ok(())
+    }
+
+    pub fn body_layers(&self) -> Vec<u8> {
+        self.arr.plane.iter().map(|&p| solver::particle_layer(p) as u8).collect()
     }
 
     /// Skip the sewing schedule (zip / settle): the cloth is already assembled (game cloth on a skinned mesh).
@@ -409,6 +624,11 @@ impl Simulation {
 
     /// One frame of the studio schedule (`ClothSimulation.Update`).
     pub fn step_frame(&mut self) {
+        self.step_frame_rb(true);
+    }
+
+    /// One frame; `readback` = bring the GPU state back to the CPU mirror (always true on the CPU).
+    fn step_frame_rb(&mut self, readback: bool) {
         let t0 = Instant::now();
         let prm = &self.params;
         let dt = prm.frame_dt / prm.slow_motion.max(1.0);
@@ -450,12 +670,22 @@ impl Simulation {
         for (r, r0) in self.arr.seam_rest.iter_mut().zip(&self.seam_rest0) {
             *r = r0 * shrink;
         }
+        // seams under repair: rest < 0 = closing to 0 at a capped speed (solver::coupling_pass / cloth.wgsl)
+        for (r, &rep) in self.arr.seam_rest.iter_mut().zip(&self.repair) {
+            if rep {
+                *r = -1.0;
+            }
+        }
+        let substeps = prm.effective_substeps();
         let p = StepParams {
             dt,
-            substeps: prm.effective_substeps(),
+            substeps,
+            seam_repair_step: prm.seam_repair_speed.max(0.0) * dt / substeps as f32,
+            layer_split: prm.layer_split,
+            strain_iters: prm.strain_iters,
             iterations: prm.iterations,
             gravity: Vec3::new(0.0, -9.81 * g, 0.0),
-            wind: Vec3::from(prm.wind),
+            wind: Vec3::from(prm.wind) + self.arr.body_vel_mean * prm.drag_root_follow,
             extra_damping: extra_damp,
             friction_scale: fric * prm.friction_scale,
             collision_margin: prm.collision_margin,
@@ -474,20 +704,44 @@ impl Simulation {
             floor_y: prm.floor_y,
             fixed_normals: prm.fixed_normals,
         };
-        let body = match &self.sdf_next {
-            Some(b) => solver::BodyField { a: &self.sdf, b, t0: self.body_t.0, t1: self.body_t.1 },
-            None => solver::BodyField::fixed(&self.sdf),
-        };
-        solver::run_frame(&mut self.arr, &p, &body);
-        self.refresh_normals();
+        if let Some(g) = self.gpu.as_mut().filter(|_| self.params.gpu) {
+            if self.gpu_dirty {
+                g.upload_state(&self.arr);
+                self.gpu_dirty = false;
+            }
+            if self.plane_dirty {
+                g.upload_plane(&self.arr);
+                self.plane_dirty = false;
+            }
+            let body = (&self.sdf, self.sdf_next.as_ref(), self.body_t.0, self.body_t.1);
+            g.run_frame(&mut self.arr, &p, body, self.params.fixed_normals, readback);
+        } else {
+            let body = match &self.sdf_next {
+                Some(b) => solver::BodyField { a: &self.sdf, b, t0: self.body_t.0, t1: self.body_t.1 },
+                None => solver::BodyField::fixed(&self.sdf),
+            };
+            solver::run_frame(&mut self.arr, &p, &body);
+            self.refresh_normals();
+        }
         self.frame += 1;
         self.last_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.sum_ms += self.last_ms as f64;
     }
 
+    /// Advance `frames` frames (GPU: the state comes back to the CPU after the last one only).
     pub fn step(&mut self, frames: usize) {
-        for _ in 0..frames {
-            self.step_frame();
+        self.update_seam_repair();
+        self.update_tangle_release();
+        let t0 = Instant::now();
+        let sum0 = self.sum_ms;
+        for k in 0..frames {
+            self.step_frame_rb(k + 1 == frames);
+        }
+        if frames > 1 && self.using_gpu() {
+            // GPU frames are queued and only the last one waits: spread the wall time over the batch
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.last_ms = (ms / frames as f64) as f32;
+            self.sum_ms = sum0 + ms;
         }
     }
 
@@ -539,6 +793,163 @@ impl Simulation {
             contacts: a.contact_count.iter().map(|&c| c as usize).sum(),
             substeps: self.params.effective_substeps(),
             blocks: a.block_count(),
+            backend: if self.using_gpu() { "gpu" } else { "cpu" }.into(),
+            gpu_info: match (&self.gpu, &self.gpu_error) {
+                (Some(g), _) => format!("{}, {} colours", g.adapter(), g.colors),
+                (None, Some(e)) => e.clone(),
+                _ => String::new(),
+            },
+            seam_repair: self.repair.iter().filter(|&&r| r).count(),
+            seam_repair_particles: a.plane.iter().filter(|&&p| p & solver::BODY_OFF != 0).count(),
+            tangle_released: a.plane.iter().filter(|&&p| p & solver::NO_CONTACT != 0).count(),
         }
+    }
+
+    // ---- seam repair
+    /// Fabric adjacency (stretch edges, with rest lengths) for the repair region, built on first use.
+    fn repair_adjacency(&mut self) {
+        if !self.repair_adj.0.is_empty() {
+            return;
+        }
+        let a = &self.arr;
+        let mut deg = vec![0u32; a.n + 1];
+        for e in &a.stretch_idx {
+            deg[e[0] as usize] += 1;
+            deg[e[1] as usize] += 1;
+        }
+        let mut start = vec![0u32; a.n + 1];
+        for i in 0..a.n {
+            start[i + 1] = start[i] + deg[i];
+        }
+        let mut fill = start.clone();
+        let mut list = vec![(0u32, 0f32); start[a.n] as usize];
+        for (c, e) in a.stretch_idx.iter().enumerate() {
+            let r = a.stretch_rest[c];
+            for (u, v) in [(e[0], e[1]), (e[1], e[0])] {
+                list[fill[u as usize] as usize] = (v, r);
+                fill[u as usize] += 1;
+            }
+        }
+        self.repair_adj = (start, list);
+    }
+
+    /// Once per step() call, on the CPU mirror (current after every call): find the seam pairs a limb split, flag
+    /// them (capped seam correction) and take the cloth around them out of body collision; release closed ones.
+    fn update_seam_repair(&mut self) {
+        let active = self.params.seam_repair && self.phase == Phase::Live && self.sdf_next.is_some() && !self.arr.seam_idx.is_empty();
+        if !active {
+            self.repair_base.clear();
+            if self.repair.iter().any(|&r| r) {
+                self.repair.iter_mut().for_each(|r| *r = false);
+                self.set_body_off(&[]);
+            }
+            return;
+        }
+        if self.repair_base.is_empty() {
+            // gaps when the motion starts: seams the drape left open (armpit overlap of the rig) are not "split"
+            let a = &self.arr;
+            self.repair_base = a.seam_idx.iter().map(|s| a.x[s[0] as usize].distance(a.x[s[1] as usize])).collect();
+        }
+        const TRIGGER: f32 = 0.005; // gap that counts as open (m)
+        const RELEASE: f32 = 0.002; // closed again
+        const PINCH: f32 = 0.012; // both this close to the body with opposed normals = pinched around a limb
+        const DEEP: f32 = 0.005; // keep the region out of collision while the closed seam is this deep in the body
+        let g: &SdfGrid = self.sdf_next.as_ref().unwrap();
+        let a = &self.arr;
+        let base = &self.repair_base;
+        let flags: Vec<bool> = a
+            .seam_idx
+            .par_iter()
+            .zip(self.repair.par_iter())
+            .enumerate()
+            .map(|(k, (s, &was))| {
+                let (xi, xj) = (a.x[s[0] as usize], a.x[s[1] as usize]);
+                let gap = xi.distance(xj);
+                let (li, lj) = (solver::particle_layer(a.plane[s[0] as usize]), solver::particle_layer(a.plane[s[1] as usize]));
+                let (di, ni) = solver::sample_grad_layer(g, xi, li);
+                let (dj, nj) = solver::sample_grad_layer(g, xj, lj);
+                if was {
+                    return !(gap < base[k] + RELEASE && di.min(dj) > -DEEP);
+                }
+                if gap <= base[k] + TRIGGER {
+                    return false;
+                }
+                let dm = solver::sample_grad_layer(g, (xi + xj) * 0.5, li).0;
+                let crossed = dm < 0.0 && dm < di.min(dj) - 0.002;
+                let pinched = di < PINCH && dj < PINCH && ni.dot(nj) < -0.3;
+                crossed || pinched
+            })
+            .collect();
+        if flags == self.repair {
+            return;
+        }
+        self.repair = flags;
+        let seeds: Vec<u32> = self.arr.seam_idx.iter().zip(&self.repair).filter(|(_, r)| **r).flat_map(|(s, _)| [s[0], s[1]]).collect();
+        self.set_body_off(&seeds);
+    }
+
+    /// Particles within `seam_repair_radius` (along the fabric) of `seeds` ignore the body; everybody else collides.
+    fn set_body_off(&mut self, seeds: &[u32]) {
+        let r = self.params.seam_repair_radius.max(0.0);
+        self.flag_region(seeds, r, solver::BODY_OFF);
+    }
+
+    /// Set `bit` of `plane` on the particles within `r` (geodesic, along the fabric) of `seeds`, clear it elsewhere.
+    fn flag_region(&mut self, seeds: &[u32], r: f32, bit: u8) {
+        let n = self.arr.n;
+        let mut dist = vec![f32::MAX; n];
+        if !seeds.is_empty() {
+            self.repair_adjacency();
+            let (start, list) = &self.repair_adj;
+            let mut queue = std::collections::VecDeque::new();
+            for &s in seeds {
+                dist[s as usize] = 0.0;
+                queue.push_back(s);
+            }
+            // label-correcting search: the regions are small
+            while let Some(u) = queue.pop_front() {
+                let du = dist[u as usize];
+                for &(v, l) in &list[start[u as usize] as usize..start[u as usize + 1] as usize] {
+                    let dv = du + l;
+                    if dv <= r && dv < dist[v as usize] {
+                        dist[v as usize] = dv;
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            let p = self.arr.plane[i] & !bit;
+            self.arr.plane[i] = if dist[i] < f32::MAX { p | bit } else { p };
+        }
+        self.plane_dirty = true;
+    }
+
+    // ---- tangle release
+    /// Once per step() call: particles whose fabric is overstretched (`tangle_strain`) and the cloth around them
+    /// (`tangle_radius`) leave the cloth-cloth contacts until the strain is back under `tangle_relax`. A stretched patch
+    /// means contacts are fighting the body or each other (cloth caught under a band, layers pinched): letting the layers
+    /// pass through each other there keeps the mesh intact, the contacts come back once it has relaxed.
+    fn update_tangle_release(&mut self) {
+        let on = self.params.tangle_release && self.params.self_collision && self.phase != Phase::Zipping;
+        if !on {
+            if self.tangle.iter().any(|&t| t) {
+                self.tangle.iter_mut().for_each(|t| *t = false);
+                self.flag_region(&[], 0.0, solver::NO_CONTACT);
+            }
+            return;
+        }
+        let strain = self.vertex_strain();
+        let (hi, lo) = (self.params.tangle_strain, self.params.tangle_relax);
+        if self.tangle.len() != strain.len() {
+            self.tangle = vec![false; strain.len()];
+        }
+        let next: Vec<bool> = strain.iter().zip(&self.tangle).map(|(&s, &was)| s > hi || (was && s > lo)).collect();
+        if next == self.tangle {
+            return;
+        }
+        self.tangle = next;
+        let seeds: Vec<u32> = (0..self.tangle.len() as u32).filter(|&i| self.tangle[i as usize]).collect();
+        self.flag_region(&seeds, self.params.tangle_radius.max(0.0), solver::NO_CONTACT);
     }
 }

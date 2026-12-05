@@ -101,7 +101,7 @@ fn deterministic() {
     let gs = garments();
     let sdf = Arc::new(load_sdf());
     let run = || {
-        let mut s = Simulation::new(&gs, sdf.clone(), SimParams::default()).unwrap();
+        let mut s = Simulation::new(&gs, sdf.clone(), SimParams::unity_reference()).unwrap();
         s.step(25);
         s.positions().to_vec()
     };
@@ -128,7 +128,7 @@ fn float_noise_floor() {
                 *p + Vec3::new(r(), r(), r())
             })
             .collect();
-        let mut sim = Simulation::with_positions(&gs, Some(&pos), Arc::new(load_sdf()), SimParams { fixed_normals: true, ..Default::default() }).unwrap();
+        let mut sim = Simulation::with_positions(&gs, Some(&pos), Arc::new(load_sdf()), SimParams { fixed_normals: true, ..SimParams::unity_reference() }).unwrap();
         sim.arr.normals.iter_mut().for_each(|v| *v = Vec3::Z);
         sim
     };
@@ -162,7 +162,7 @@ fn settled_variability() {
                 *p + Vec3::new(r(), r(), r())
             })
             .collect();
-        let mut sim = Simulation::with_positions(&gs, Some(&pos), sdf.clone(), SimParams { fixed_normals: true, ..Default::default() }).unwrap();
+        let mut sim = Simulation::with_positions(&gs, Some(&pos), sdf.clone(), SimParams { fixed_normals: true, ..SimParams::unity_reference() }).unwrap();
         sim.arr.normals.iter_mut().for_each(|v| *v = Vec3::Z);
         sim.step(300);
         let st = sim.stats();
@@ -184,7 +184,7 @@ fn trajectory_matches_unity() {
     println!("start positions: arranger vs Unity max {mx:.2e} mean {mean:.2e}");
     assert!(mx < 2e-4);
 
-    let params = SimParams { fixed_normals: true, ..Default::default() };
+    let params = SimParams { fixed_normals: true, ..SimParams::unity_reference() };
     assert_eq!(params.effective_substeps(), 30);
     let mut sim = Simulation::with_positions(&gs, Some(&frames[0].x), Arc::new(load_sdf()), params).unwrap();
     sim.arr.normals.iter_mut().for_each(|v| *v = Vec3::Z);
@@ -266,7 +266,7 @@ fn drape_statistics_match_unity() {
     let start = load_traj("traj.bin", n).remove(0).x;
     let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir().join("traj2_meta.json")).unwrap()).unwrap();
     let unity = meta["stats"].as_array().unwrap();
-    let mut sim = Simulation::with_positions(&gs, Some(&start), Arc::new(load_sdf()), SimParams { fixed_normals: true, ..Default::default() }).unwrap();
+    let mut sim = Simulation::with_positions(&gs, Some(&start), Arc::new(load_sdf()), SimParams { fixed_normals: true, ..SimParams::unity_reference() }).unwrap();
     sim.arr.normals.iter_mut().for_each(|v| *v = Vec3::Z);
     println!("frame | phase | avg strain rust/unity | p95 | max strain | seam gap cm | inside | ms");
     let mut last = None;

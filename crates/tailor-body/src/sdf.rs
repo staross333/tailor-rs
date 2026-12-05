@@ -26,6 +26,19 @@ pub struct SdfGrid {
 }
 
 impl SdfGrid {
+    /// Cells of one layer.
+    #[inline]
+    pub fn cells(&self) -> usize {
+        self.dims.x as usize * self.dims.y as usize * self.dims.z as usize
+    }
+
+    /// Number of stacked fields in `d` (same grid, layer k at `k * cells()`); `sample` / `gradient` read layer 0.
+    /// Layered body grids (`Body::bake_layers`) hold the full body, then body parts for collision locality.
+    #[inline]
+    pub fn layers(&self) -> usize {
+        (self.d.len() / self.cells().max(1)).max(1)
+    }
+
     #[inline]
     pub fn index(&self, x: usize, y: usize, z: usize) -> usize {
         x + self.dims.x as usize * (y + self.dims.y as usize * z)
@@ -98,10 +111,15 @@ pub fn bake(verts: &[Vec3], tris: &[u32], cell: f32, pad: f32) -> SdfGrid {
 
 pub fn bake_with(verts: &[Vec3], tris: &[u32], cell: f32, pad: f32, band_cells: usize) -> SdfGrid {
     assert!(cell > 0.0 && !verts.is_empty() && tris.len() >= 3);
+    let (origin, dims) = grid_bounds(verts, cell, pad, band_cells);
+    bake_in(verts, tris, origin, dims, cell, band_cells)
+}
+
+/// Grid origin / dims that `bake_with` uses for these vertices.
+pub fn grid_bounds(verts: &[Vec3], cell: f32, pad: f32, band_cells: usize) -> (Vec3, UVec3) {
     let band = band_cells as f32 * cell;
     // The border must be outside the band so the flood fill has seeds.
     let pad = pad.max(band + 2.0 * cell);
-
     let mut mn = Vec3::splat(f32::MAX);
     let mut mx = Vec3::splat(f32::MIN);
     for &v in verts {
@@ -111,7 +129,14 @@ pub fn bake_with(verts: &[Vec3], tris: &[u32], cell: f32, pad: f32, band_cells: 
     let origin = mn - Vec3::splat(pad);
     let ext = mx + Vec3::splat(pad) - origin;
     let dims_f = (ext / cell).ceil() + Vec3::ONE;
-    let (nx, ny, nz) = (dims_f.x as usize, dims_f.y as usize, dims_f.z as usize);
+    (origin, UVec3::new(dims_f.x as u32, dims_f.y as u32, dims_f.z as u32))
+}
+
+/// Bake into a given grid (e.g. a sub-mesh on the grid of the whole body). The grid border must be outside the band.
+pub fn bake_in(verts: &[Vec3], tris: &[u32], origin: Vec3, dims: UVec3, cell: f32, band_cells: usize) -> SdfGrid {
+    assert!(cell > 0.0 && !verts.is_empty() && tris.len() >= 3);
+    let band = band_cells as f32 * cell;
+    let (nx, ny, nz) = (dims.x as usize, dims.y as usize, dims.z as usize);
 
     // orientation from the signed volume
     let mut vol = 0f64;

@@ -43,6 +43,33 @@ pub struct StepParams {
     pub floor_y: f32,
     /// keep the normals at (0,0,-1) instead of the surface normals (reproduces a Unity reference that did not update them)
     pub fixed_normals: bool,
+    /// largest change of a repaired seam's length per substep (m; seams with rest < 0 are under repair)
+    pub seam_repair_step: f32,
+    /// no cloth contacts between cloth on the arms (collision layer 3) and cloth of other layers (pinch, see cloth.wgsl)
+    pub layer_split: bool,
+    /// strain limiting passes per substep (if limits are set)
+    pub strain_iters: usize,
+}
+
+/// `layer_split`: one of the two particles collides with the arms only, the other one with the body without the arms.
+#[inline]
+pub fn layers_split(a: u8, b: u8) -> bool {
+    (particle_layer(a) == 3) != (particle_layer(b) == 3)
+}
+
+/// `plane` flag bit: the particle ignores the body (seam repair). The low two bits are the symmetry plane mode.
+pub const BODY_OFF: u8 = 4;
+/// `plane` bits 3-4: the body collision layer of the particle (`tailor_body::layers`: 0 full body, 1 no arms, 2 skirt
+/// hull, 3 arms only). Grids with fewer layers (a static rest-pose field) are read at layer 0.
+pub const LAYER_SHIFT: u8 = 3;
+pub const LAYER_MASK: u8 = 3 << LAYER_SHIFT;
+/// `plane` flag bit: tangle release, the particle and its triangles take no part in cloth-cloth contacts (the fabric
+/// around it is overstretched: contacts fighting the body / each other; letting the layers pass keeps the mesh intact).
+pub const NO_CONTACT: u8 = 32;
+
+#[inline]
+pub fn particle_layer(plane: u8) -> usize {
+    ((plane & LAYER_MASK) >> LAYER_SHIFT) as usize
 }
 
 impl StepParams {
@@ -72,7 +99,14 @@ impl XView {
 /// interpolant (Unity `SampleGrad`); outside: the extended sample and a central-difference normal.
 #[inline]
 pub fn sample_grad(g: &SdfGrid, p: Vec3) -> (f32, Vec3) {
+    sample_grad_layer(g, p, 0)
+}
+
+/// `sample_grad` of collision layer `layer` (layer 0 if the grid has no such layer). Outside the grid: layer 0.
+#[inline]
+pub fn sample_grad_layer(g: &SdfGrid, p: Vec3, layer: usize) -> (f32, Vec3) {
     let dims = g.dims;
+    let layer = if layer < g.layers() { layer } else { 0 };
     if dims.x >= 2 {
         let u = (p - g.origin) / g.cell;
         let hi = Vec3::new((dims.x - 1) as f32, (dims.y - 1) as f32, (dims.z - 1) as f32);
@@ -82,7 +116,7 @@ pub fn sample_grad(g: &SdfGrid, p: Vec3) -> (f32, Vec3) {
             let sy = dims.x as usize;
             let sz = sy * dims.y as usize;
             let b = ix + iy * sy + iz * sz;
-            let d = &g.d;
+            let d = &g.d[layer * g.cells()..];
             let (c000, c100, c010, c110) = (d[b], d[b + 1], d[b + sy], d[b + 1 + sy]);
             let (c001, c101, c011, c111) = (d[b + sz], d[b + 1 + sz], d[b + sy + sz], d[b + 1 + sy + sz]);
             let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
@@ -119,15 +153,15 @@ impl<'a> BodyField<'a> {
         BodyField { a: g, b: g, t0: 0.0, t1: 0.0 }
     }
     #[inline]
-    fn sample(&self, p: Vec3, t: f32) -> (f32, Vec3) {
+    fn sample(&self, p: Vec3, t: f32, layer: usize) -> (f32, Vec3) {
         if std::ptr::eq(self.a, self.b) || t <= 0.0 {
-            return sample_grad(self.a, p);
+            return sample_grad_layer(self.a, p, layer);
         }
         if t >= 1.0 {
-            return sample_grad(self.b, p);
+            return sample_grad_layer(self.b, p, layer);
         }
-        let (da, na) = sample_grad(self.a, p);
-        let (db, nb) = sample_grad(self.b, p);
+        let (da, na) = sample_grad_layer(self.a, p, layer);
+        let (db, nb) = sample_grad_layer(self.b, p, layer);
         let n = na * (1.0 - t) + nb * t;
         let l = n.length();
         (da + (db - da) * t, if l > 1e-9 { n / l } else { nb })
@@ -295,16 +329,17 @@ fn sign0(v: f32) -> f32 {
 
 // ------------------------------------------------------------------------------------------------ vertex job
 fn vertex_pass(a: &mut SolverArrays, p: &StepParams, body: &BodyField, bt: f32, h: f32, finish: bool, predict: bool, use_bound: bool) {
-    let SolverArrays { x, v, x_prev, normals, w, friction, thickness, damping, drag, plane, xq, bound, body_vel, anchor_a, anchor_b, max_dist, .. } = a;
+    let SolverArrays { x, v, x_prev, normals, w, friction, thickness, damping, drag, plane, xq, bound, body_vel, anchor_a, anchor_b, max_dist, on_body, .. } = a;
     let (normals, w, friction, thickness, damping, drag, plane, xq, bound, body_vel, anchor_a, anchor_b, max_dist) =
         (&*normals, &*w, &*friction, &*thickness, &*damping, &*drag, &*plane, &*xq, &*bound, &*body_vel, &*anchor_a, &*anchor_b, &*max_dist);
+    on_body.resize(x.len(), 0.0);
     let anchored = !anchor_a.is_empty();
     // anchors move with the body blend: (bt - t0) / (t1 - t0) of the way from a to b; at the end of the coming substep
     // for the prediction (pinned particles are placed there)
     let span = body.t1 - body.t0;
     let frac = |t: f32| if span.abs() > 1e-9 { ((t - body.t0) / span).clamp(0.0, 1.0) } else { 1.0 };
     let (f_now, f_next) = (frac(bt), frac(bt + span / p.substeps as f32));
-    x.par_iter_mut().zip(v.par_iter_mut()).zip(x_prev.par_iter_mut()).enumerate().for_each(|(i, ((xi_ref, vi_ref), xpi_ref))| {
+    x.par_iter_mut().zip(v.par_iter_mut()).zip(x_prev.par_iter_mut()).zip(on_body.par_iter_mut()).enumerate().for_each(|(i, (((xi_ref, vi_ref), xpi_ref), ob_ref))| {
         let wi = w[i];
         if anchored && finish && wi > 0.0 {
             // max distance from the skinned position (engine "max distance" / Unity Cloth constraint sphere)
@@ -330,8 +365,10 @@ fn vertex_pass(a: &mut SolverArrays, p: &StepParams, body: &BodyField, bt: f32, 
                         pos = bas + d * (b / l);
                     }
                 }
-                // body collision with Coulomb friction relative to the body surface
-                let (sd0, nrm) = body.sample(pos, bt);
+                // body collision with Coulomb friction relative to the body surface (not while a seam repair
+                // pulls this cloth back through a limb)
+                let (sd0, nrm) = if plane[i] & BODY_OFF != 0 { (f32::MAX, Vec3::Y) } else { body.sample(pos, bt, particle_layer(plane[i])) };
+                *ob_ref = on_body_weight(sd0);
                 let sd = sd0 - thickness[i] - p.collision_margin;
                 if sd < 0.0 {
                     pos -= nrm * sd;
@@ -355,7 +392,7 @@ fn vertex_pass(a: &mut SolverArrays, p: &StepParams, body: &BodyField, bt: f32, 
                     pos.x -= dx.x * 0.8;
                     pos.z -= dx.z * 0.8;
                 }
-                let pm = plane[i];
+                let pm = plane[i] & 3;
                 if pm == 2 || (pm == 1 && pos.x < 0.0) {
                     pos.x = 0.0;
                 }
@@ -388,6 +425,21 @@ fn vertex_pass(a: &mut SolverArrays, p: &StepParams, body: &BodyField, bt: f32, 
             *xi_ref = xi + vel * h;
         }
     });
+    if predict && use_bound && !a.body_vel.is_empty() {
+        // the displacement bound is relative to the body under the particle: a stack of cloth carried along by a
+        // walking body is a rigid move (no new intersections). Measured from the last query position, the bound
+        // (0.45 x a few mm where layers touch) would cap such cloth at ~0.3 m/s and leave it behind, frozen.
+        // All the cloth follows the whole body (root motion, the mean); the local motion of a limb only the cloth on it
+        // (a flared hem 20 cm from the shin must not follow the shin).
+        let m = a.body_vel_mean;
+        a.xq.par_iter_mut().zip(a.body_vel.par_iter()).zip(a.on_body.par_iter()).for_each(|((q, bv), &ob)| *q += (m + (*bv - m) * ob) * h);
+    }
+}
+
+/// 1 within 2 cm of the body surface, fading to 0 at 5 cm (cloth carried by the body, `vertex_pass`).
+#[inline]
+pub fn on_body_weight(sd: f32) -> f32 {
+    ((0.05 - sd) / 0.03).clamp(0.0, 1.0)
 }
 
 // ------------------------------------------------------------------------------------------------ blocks / coupling
@@ -474,7 +526,13 @@ fn coupling_pass(a: &mut SolverArrays, p: &StepParams, inv_h2: f32, inv_comp: f3
             if len < 1e-9 {
                 continue;
             }
-            let dl = -(len - a.seam_rest[c]) / (ws + seam_alpha);
+            let rest = a.seam_rest[c];
+            let mut dl = -(len - rest.max(0.0)) / (ws + seam_alpha);
+            if rest < 0.0 {
+                // under repair: close at a capped speed (the pair is on both sides of a limb)
+                let cap = p.seam_repair_step / ws;
+                dl = dl.clamp(-cap, cap);
+            }
             let nrm = d / len;
             xv.set(i, xv.get(i) + nrm * (dl * wi));
             xv.set(j, xv.get(j) - nrm * (dl * wj));
@@ -513,11 +571,11 @@ fn tri_hash(a: &mut SolverArrays, cell_size: f32, init_d: u32) {
 
 /// Per particle: the nearest foreign triangles within the contact radius (+ side), the distance to the nearest foreign
 /// triangle and (atomically) each triangle's distance to its nearest foreign particle.
-fn contact_query(a: &mut SolverArrays, cell_size: f32, radius: f32, rest_exclusion: f32) {
-    let SolverArrays { x, w, tris, weld, adj_start, adj_list, piece, pat, tri_pat, tri_cell_start, tri_cell_entries, tri_sphere, contact_tri, contact_side, contact_count, d_point, d_tri, .. } =
+fn contact_query(a: &mut SolverArrays, cell_size: f32, radius: f32, rest_exclusion: f32, layer_split: bool) {
+    let SolverArrays { x, w, tris, weld, adj_start, adj_list, piece, pat, tri_pat, tri_cell_start, tri_cell_entries, tri_sphere, contact_tri, contact_side, contact_count, d_point, d_tri, plane, .. } =
         a;
-    let (x, w, tris, weld, adj_start, adj_list, piece, pat, tri_pat, tri_cell_start, tri_cell_entries, tri_sphere, d_tri) = (
-        &*x, &*w, &*tris, &*weld, &*adj_start, &*adj_list, &*piece, &*pat, &*tri_pat, &*tri_cell_start, &*tri_cell_entries, &*tri_sphere, &*d_tri,
+    let (x, w, tris, weld, adj_start, adj_list, piece, pat, tri_pat, tri_cell_start, tri_cell_entries, tri_sphere, d_tri, plane) = (
+        &*x, &*w, &*tris, &*weld, &*adj_start, &*adj_list, &*piece, &*pat, &*tri_pat, &*tri_cell_start, &*tri_cell_entries, &*tri_sphere, &*d_tri, &*plane,
     );
     let size = tri_cell_start.len() - 1;
     contact_tri
@@ -536,6 +594,11 @@ fn contact_query(a: &mut SolverArrays, cell_size: f32, radius: f32, rest_exclusi
             let mut cnt = 0usize;
             let mut best_d = [f32::MAX; MAX_CONTACTS];
             let mut dmin = radius;
+            if plane[p] & NO_CONTACT != 0 {
+                *cc = 0;
+                *dp = dmin;
+                return;
+            }
             let near = |a: u32, b: u32| -> bool {
                 if a == b {
                     return true;
@@ -555,6 +618,12 @@ fn contact_query(a: &mut SolverArrays, cell_size: f32, radius: f32, rest_exclusi
                                 continue;
                             }
                             let (ia, ib, ic) = (tris[t * 3] as usize, tris[t * 3 + 1] as usize, tris[t * 3 + 2] as usize);
+                            if layer_split && layers_split(plane[p], plane[ia]) {
+                                continue;
+                            }
+                            if (plane[ia] | plane[ib] | plane[ic]) & NO_CONTACT != 0 {
+                                continue;
+                            }
                             if piece[ia] == pp {
                                 let tp = tri_pat[t];
                                 if pr.distance(tp.truncate()) < rest_exclusion + tp.z {
@@ -769,6 +838,39 @@ fn contact_apply(a: &mut SolverArrays) {
 
 // ------------------------------------------------------------------------------------------------ frame
 /// Advance one frame (`substeps` XPBD steps of `dt / substeps`).
+/// Strain limiting (Provot 1995): fabric edges longer than their limit are pulled back to it, Jacobi with the corrections
+/// averaged per particle (one pass per substep). Only overstretched edges act, so below the limit the membrane alone
+/// decides the drape; above it the fabric behaves inextensible (a waistband holds the skirt, a sleeve is not drawn out).
+fn strain_limit_pass(a: &mut SolverArrays) {
+    if a.sl_start.is_empty() {
+        return;
+    }
+    let SolverArrays { x, w, sl_start, sl_list, sl_delta, .. } = a;
+    let (xr, w, st, li) = (&*x, &*w, &*sl_start, &*sl_list);
+    sl_delta.resize(xr.len(), Vec3::ZERO);
+    sl_delta.par_iter_mut().enumerate().for_each(|(i, d)| {
+        *d = Vec3::ZERO;
+        let wi = w[i];
+        if wi <= 0.0 {
+            return;
+        }
+        let xi = xr[i];
+        let (mut sum, mut c) = (Vec3::ZERO, 0u32);
+        for &(j, lmax) in &li[st[i] as usize..st[i + 1] as usize] {
+            let e = xr[j as usize] - xi;
+            let l = e.length();
+            if l > lmax {
+                sum += e * ((l - lmax) / l * wi / (wi + w[j as usize]));
+                c += 1;
+            }
+        }
+        if c > 0 {
+            *d = sum / c as f32;
+        }
+    });
+    x.par_iter_mut().zip(sl_delta.par_iter()).for_each(|(xi, d)| *xi += *d);
+}
+
 pub fn run_frame(a: &mut SolverArrays, p: &StepParams, body: &BodyField) {
     // body blend at the end of substep s
     let bt = |s: usize| body.t0 + (body.t1 - body.t0) * (s as f32 / p.substeps as f32);
@@ -787,7 +889,7 @@ pub fn run_frame(a: &mut SolverArrays, p: &StepParams, body: &BodyField) {
         vertex_pass(a, p, body, bt(s), h, s > 0, !q, sc);
         if q {
             tri_hash(a, cell, r.to_bits());
-            contact_query(a, cell, r, p.rest_exclusion);
+            contact_query(a, cell, r, p.rest_exclusion, p.layer_split);
             bound_pass(a, ratio);
             gather_build(a);
             vertex_pass(a, p, body, bt(s), h, false, true, sc);
@@ -800,6 +902,9 @@ pub fn run_frame(a: &mut SolverArrays, p: &StepParams, body: &BodyField) {
             block_pass(a, n_int + n_even, n_odd, inv_h2, inv_comp, reverse, do_bend);
         }
         coupling_pass(a, p, inv_h2, inv_comp);
+        for _ in 0..p.strain_iters {
+            strain_limit_pass(a);
+        }
         if sc {
             contact_solve(a, p.cloth_thickness, p.cloth_friction);
             contact_apply(a);

@@ -9,6 +9,9 @@ tailor-body = { path = "../tailor-body" }
 tailor-garment = { path = "../tailor-garment" }
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
+wgpu = "30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 tailor-pattern = { path = "../tailor-pattern" }

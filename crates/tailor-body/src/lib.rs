@@ -1,6 +1,7 @@
 //! tailor-body: the SOMA body for tailor-rs. LBS posing, body parts, SDF bake, landmarks / girths.
 
 pub mod landmarks;
+pub mod layers;
 pub mod parts;
 pub mod sdf;
 pub mod skin;
@@ -75,6 +76,11 @@ impl Body {
 
     pub fn bake_sdf(&self, pos: &[Vec3], cell: f32, pad: f32) -> SdfGrid {
         bake(pos, &self.indices, cell, pad)
+    }
+
+    /// The collision layers of a posed body (`layers::bake_layers`): full body, no arms, skirt hull, arms only.
+    pub fn bake_layers(&self, pos: &[Vec3], cell: f32, pad: f32) -> SdfGrid {
+        layers::bake_layers(pos, &self.indices, &self.parts, cell, pad)
     }
 
     /// Joint world positions by name for the given skinning matrices (None = bind pose).
