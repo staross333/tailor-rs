@@ -12,7 +12,6 @@ The Rust / Python tests below check the same things headless.
 | `server` | server up, Python version | page load (`GET /api/info`) |
 | `rs` | `tailor_rs` imported (version) | page load |
 | `body` | body loaded, 18,056 vertices (SOMA mid mesh) | Tailor tab > Load body |
-| `stream` | Rust stream > 20 fps | Tailor tab > "stream WaveCloth from Rust" |
 
 ## M1: body
 

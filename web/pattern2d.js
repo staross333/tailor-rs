@@ -31,6 +31,8 @@ function polyMid(pts) {
 export class PatternView {
   constructor(container) {
     this.box = container;
+    this.seamEls = new Map();   // hover can fire before the first _render
+    this._seamData = {};
     this.svg = el('svg', { class: 'pat-svg' }, container);
     const defs = el('defs', {}, this.svg);
     const g1 = el('pattern', { id: 'grid10', width: 10, height: 10, patternUnits: 'userSpaceOnUse' }, defs);

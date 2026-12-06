@@ -90,14 +90,12 @@ const S = {
   meas: null,
 };
 const A = {                       // animation
-  clip: '', inPlace: false, meta: null, frames: [], loaded: 0, token: 0,
+  clip: '', inPlace: true, meta: null, frames: [], loaded: 0, token: 0,
   playing: false, frame: 0, playStart: 0, fpsCount: 0, fpsT0: performance.now(), shownFps: 0,
   rec: null,                      // recorded cloth {clip, inPlace, frames}: playback only exists for a recording
 };
 // frames that can be played: the recorded ones of the selected clip (the body alone, without its cloth, is useless)
 const playable = () => (A.meta && A.rec && A.rec.clip === A.clip && A.rec.inPlace === A.inPlace ? Math.min(A.rec.frames, A.meta.frames) : 0);
-let clothMesh = null;
-let clothGeo = null;
 
 const SKIN = new THREE.Color(0xd9a98d).toArray();
 const PALETTE_HEX = [0x8395a7, 0xee5253, 0xfeca57, 0x10ac84, 0x48dbfb, 0xff9f43, 0x2e86de, 0xfd79a8, 0x8e44ad];
@@ -786,56 +784,6 @@ Debug.init({
   sim: Sim.state, retopo: Retopo.state,
   get garmentMesh() { return garmentMesh; }, get garmentData() { return garmentData; },
 });
-
-// ---------- Rust stream test ----------
-let ws = null;
-let frames = 0, fpsT0 = 0;
-let fpsTimer = null;
-
-function stopStream() {
-  if (ws) { ws.close(); ws = null; }
-  clearInterval(fpsTimer);
-  if (clothMesh) { scene.remove(clothMesh); clothGeo.dispose(); clothMesh = clothGeo = null; }
-  $('streaminfo').textContent = '';
-}
-
-function startStream() {
-  ws = new WebSocket(`ws://${location.host}/ws/wave`);
-  ws.binaryType = 'arraybuffer';
-  let vcount = 0;
-  ws.onmessage = (ev) => {
-    if (typeof ev.data === 'string') {
-      const m = JSON.parse(ev.data);
-      vcount = m.vertex_count;
-      clothGeo = new THREE.BufferGeometry();
-      clothGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vcount * 3), 3).setUsage(THREE.DynamicDrawUsage));
-      clothGeo.setIndex(m.indices);
-      clothMesh = new THREE.Mesh(clothGeo, new THREE.MeshStandardMaterial({ color: 0x4f8cff, roughness: 0.6, side: THREE.DoubleSide }));
-      clothMesh.frustumCulled = false;
-      scene.add(clothMesh);
-      frames = 0; fpsT0 = performance.now();
-      fpsTimer = setInterval(() => {
-        const now = performance.now();
-        const fps = frames / ((now - fpsT0) / 1000);
-        frames = 0; fpsT0 = now;
-        $('streaminfo').textContent = `${vcount} verts, ${fps.toFixed(1)} fps`;
-        check('stream', fps > 20, `Rust stream: ${fps.toFixed(1)} fps (${vcount} verts)`);
-      }, 1000);
-      return;
-    }
-    const arr = new Float32Array(ev.data);
-    clothGeo.attributes.position.array.set(arr);
-    clothGeo.attributes.position.needsUpdate = true;
-    clothGeo.computeVertexNormals();
-    frames++;
-  };
-  ws.onerror = () => check('stream', false, 'Rust stream: websocket error');
-}
-
-$('stream').onchange = (e) => {
-  if (e.target.checked) startStream();
-  else { stopStream(); check('stream', null, 'Rust stream fps'); }
-};
 
 loadInfo();
 Garments.init();

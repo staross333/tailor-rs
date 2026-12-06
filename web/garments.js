@@ -59,8 +59,10 @@ function buildSlots() {
           <button class="small reset">Reset</button>
         </div>
         <div class="mut small status"></div>
-        <div class="sliders"></div>
-        <details><summary class="mut small">more parameters</summary><div class="sliders adv"></div></details>
+        <details class="sizes"><summary class="small">Sizes</summary>
+          <div class="sliders"></div>
+          <details><summary class="mut small">more parameters</summary><div class="sliders adv"></div></details>
+        </details>
       </div>`;
     root.appendChild(d);
     const s = st.slots[slot];
@@ -223,6 +225,7 @@ function meshes2d(m, slots) {
 async function buildMesh() {
   if (mesh.busy) { mesh.again = true; return; }
   const info = $('meshinfo');
+  $('meshinfo-more').textContent = '';
   if (!st.job) { info.textContent = 'load a body to build and arrange the garment meshes'; return; }
   const req = meshRequest();
   if (!req.garments.length) { info.textContent = 'no garment selected'; if (Garments.onMesh) Garments.onMesh(null); view.setMeshes({}); return; }
@@ -254,8 +257,12 @@ function showMeshInfo(m) {
   const h = m.hdr, t = h.timing;
   const gs = h.stats.garments;
   const tot = gs.reduce((a, g) => ({ p: a.p + g.mesh.particles, t: a.t + g.mesh.triangles, s: a.s + g.mesh.seam_pairs }), { p: 0, t: 0, s: 0 });
-  $('meshinfo').textContent = `${tot.p.toLocaleString()} particles, ${tot.t.toLocaleString()} triangles, ${tot.s} seam pairs · build ${t.build_ms.toFixed(0)} ms, arrange ${t.arrange_ms.toFixed(0)} ms ` +
-    `(figure ${h.figure}; body shape ${t.shape_ms < 2 ? 'cached' : t.shape_ms.toFixed(0) + ' ms'}; ${h.shape_info.report})`;
+  $('meshinfo').textContent = `${tot.p.toLocaleString()} vertices · ${tot.t.toLocaleString()} triangles`;
+  // the rest stays one click away (debugging)
+  $('meshinfo-more').textContent = `${tot.s} seam pairs · build ${t.build_ms.toFixed(0)} ms, arrange ${t.arrange_ms.toFixed(0)} ms ` +
+    `(figure ${h.figure}; body shape ${t.shape_ms < 2 ? 'cached' : t.shape_ms.toFixed(0) + ' ms'}; ${h.shape_info.report})` +
+    gs.map((g) => `\n${g.id}: ${g.mesh.particles.toLocaleString()} vertices, ${g.mesh.triangles.toLocaleString()} triangles, ` +
+      `${g.mesh.seam_pairs} seam pairs, min angle ${g.mesh.min_angle_deg.toFixed(1)} deg`).join('');
   const names = gs.map((g) => g.id).join(' + ');
   const a = gs.map((g) => g.arrange);
   const pen = Math.max(...a.map((x) => x.penetration_frac ?? 0)), penN = a.reduce((s, x) => s + (x.penetration_count ?? 0), 0);
