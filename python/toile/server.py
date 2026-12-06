@@ -12,9 +12,9 @@ Routes
     GET /api/m1check/{job}                          the numeric M1 checks (JSON)
     GET /api/presets                                garment presets (id, label, slot, body filter)
     GET /api/schema/{preset}                        parameter schema (name, label, min, max, step, default, unit)
-    POST /api/pattern                               {preset, params?, job?, fit?, tight?, frame?} -> outline + validation
+    POST /api/pattern                               {preset, params?, job?, fit?, tight?, frame?, edits?} -> outline + validation
     GET /api/m2check?job=                           per preset: valid, seam mismatch, fixture deviation, fit for the job
-    POST /api/garments                              {job, garments:[{preset, params?, fit?}], spacing, style, layering?, figure?}
+    POST /api/garments                              {job, garments:[{preset, params?, fit?, edits?}], spacing, style, layering?, figure?}
                                                     -> meshed + arranged garments (binary, see `garments`)
     GET /api/m3check?job=                           M3 numbers: counts vs the Unity fixtures, mesh quality, arranged shirt + skirt
     WS  /ws/wave                                    M0 stream test
@@ -387,6 +387,11 @@ class PatternReq(BaseModel):
     fit: bool = False               # PatternFit: size the parameters to the body (needs job)
     tight: bool = False             # fit the T-shirt tight (knit) instead of casual
     frame: Optional[dict[str, float]] = None  # explicit frame (cm) instead of the job's
+    edits: Optional[dict] = None    # manual shape edits of the 2D view: {piece id: {moves, del, ins}}
+
+
+def _edits_json(edits: Optional[dict]) -> Optional[str]:
+    return json.dumps(edits) if edits else None
 
 
 def _frame_for(job: Optional[str], frame: Optional[dict], figure: str = "female"):
@@ -423,7 +428,7 @@ def pattern(req: PatternReq):
                 raise HTTPException(400, "fit needs a job (body measurements)")
             fit = tailor_rs.fit_params(req.preset, mjson, params, req.tight, frame)
             params = fit["params"]
-        res = json.loads(tailor_rs.make_pattern(req.preset, params, frame))
+        res = json.loads(tailor_rs.make_pattern(req.preset, params, frame, _edits_json(req.edits)))
     except ValueError as e:
         raise HTTPException(400, str(e))
     res["fit"] = fit
@@ -537,6 +542,7 @@ class GarmentSpec(BaseModel):
     params: Optional[dict[str, float]] = None
     fit: bool = False
     tight: bool = False
+    edits: Optional[dict] = None    # manual shape edits (see PatternReq)
 
 
 class GarmentsReq(BaseModel):
@@ -587,7 +593,7 @@ def build_arranged(req: GarmentsReq) -> tuple[object, dict]:
             if g.fit:
                 fit = tailor_rs.fit_params(g.preset, mjson, params, g.tight, fit_frame)
                 params = fit["params"]
-            jsons.append(tailor_rs.make_garment_json(g.preset, params, frame))
+            jsons.append(tailor_rs.make_garment_json(g.preset, params, frame, _edits_json(g.edits)))
         except ValueError as e:
             raise HTTPException(400, str(e))
         fits.append(fit["report"] if fit else None)

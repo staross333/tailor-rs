@@ -57,6 +57,12 @@ window.addEventListener('error', (e) => {
     <label><input type="checkbox" id="pat-seams" checked> seams</label>
     <label><input type="checkbox" id="pat-grid" checked> grid</label>
     <label><input type="checkbox" id="pat-mesh"> mesh</label>
+    <label title="Drag a point or an edge (Shift: straight). Double-click an edge: add a curve point. Double-click / right-click a curve point, or select it + Delete: remove it. Ctrl+Z: undo."><input type="checkbox" id="pat-edit"> edit shape</label>
+    <span id="pat-editbar" hidden>
+      <button id="pat-undo" class="small" title="Ctrl+Z">Undo</button>
+      <button id="pat-reset-piece" class="small" disabled>Reset piece</button>
+      <button id="pat-reset-all" class="small">Reset all</button>
+    </span>
     <span class="mut" id="pat-info"></span>
   </div>
   <div id="pat-box"></div>

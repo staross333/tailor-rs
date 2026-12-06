@@ -71,6 +71,8 @@ Each milestone ends with something visible in the browser and a check against Un
 Backlog (user requests, low priority): mouse grab/drag of the cloth in the 3D view (Unity ClothGrabber +
 SafeGrabTarget leash).
 
+TODO: pattern edits (2D view "edit shape") are lost when you switch preset, and aren't saved between sessions yet.
+
 Phase 2 (after MVP): wgpu GPU solver, game export (glTF + skin weights + per-vertex dynamic weight), materials,
 paint, more garments, integration as a tab inside the somax-char app.
 

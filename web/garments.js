@@ -10,9 +10,12 @@ const st = {
   presets: [], schema: {}, job: null, figure: 'any',
   slots: Object.fromEntries(SLOTS.map(([k]) => [k, {
     preset: '', params: {}, defaults: {}, result: null, fit: null, tight: false, busy: false, pending: null, timer: 0, ui: null,
+    edits: {},   // manual shape edits of the 2D view: {piece id: {moves, del, ins}} (crates/tailor-pattern/src/edits.rs)
   }])),
 };
 let view = null;
+const undo = [];   // [{slot, preset, edits}] states before each shape edit
+let editSel = null;   // {slot, id}: the piece selected in the 2D editor
 
 // M3 mesh state: build / arrange on the server (debounced), result handed to the 3D view (`Garments.onMesh`) and 2D view
 const mesh = { spacing: 1.2, style: 'grid', auto: true, busy: false, again: false, timer: 0, seq: 0, last: null, checkKey: '' };
@@ -80,7 +83,8 @@ function buildSlots() {
 
 async function choose(slot, id) {
   const s = st.slots[slot];
-  s.preset = id; s.result = null; s.fit = null;
+  s.preset = id; s.result = null; s.fit = null; s.edits = {};
+  for (let i = undo.length - 1; i >= 0; i--) if (undo[i].slot === slot) undo.splice(i, 1);
   if (id) {
     if (!st.schema[id]) st.schema[id] = await api('/api/schema/' + id);
     s.defaults = { ...st.schema[id].defaults };
@@ -136,7 +140,7 @@ async function regen(slot, opts = {}) {
     do {
       s.pending = null;
       const preset = s.preset;
-      const req = { preset, params: s.params, job: st.job || null, fit: !!(o.fit && st.job), tight: s.tight };
+      const req = { preset, params: s.params, job: st.job || null, fit: !!(o.fit && st.job), tight: s.tight, edits: editsOf(s) };
       let res;
       try { res = await api('/api/pattern', req); } catch (e) { s.ui.status.textContent = 'error: ' + e; break; }
       if (preset !== s.preset) { o = {}; continue; }
@@ -158,6 +162,8 @@ function showStatus(slot) {
   t += st.job ? ` · frame from body: underarm ${f.underarm_y.toFixed(1)}, shoulder ${f.shoulder_x.toFixed(1)}/${f.shoulder_y.toFixed(1)}, neck ${f.neck_y.toFixed(1)} cm`
     : ' · dress-form frame (load a body to draft on its landmarks)';
   if (s.fit) t += ` · fitted: ${s.fit.report || 'nothing to fit'}`;
+  const ne = Object.keys(s.edits).length;
+  if (ne) t += ` · shape edited by hand (${ne} piece${ne > 1 ? 's' : ''})`;
   s.ui.status.textContent = t;
 }
 
@@ -165,11 +171,51 @@ function refreshView() {
   const list = [];
   for (const [slot, label] of SLOTS) {
     const s = st.slots[slot];
-    if (s.result) list.push({ key: slot + ':' + s.preset, label: `${label}: ${s.result.label}`, slot, outline: s.result.outline, validation: s.result.validation });
+    if (s.result) {
+      list.push({
+        key: slot + ':' + s.preset, label: `${label}: ${s.result.label}`, slot, outline: s.result.outline, validation: s.result.validation,
+        ctrlSrc: s.result.ctrl_src, edits: s.edits,
+      });
+    }
   }
   view.setGarments(list);
   $('pat-info').textContent = list.length ? '' : 'pick a garment in the Tailor tab';
+  syncEditBar();
   if (mesh.auto) scheduleMesh(300);
+}
+
+// ------------------------------------------------------------------------------------------------ shape edits
+const editsOf = (s) => (Object.keys(s.edits).length ? s.edits : null);
+
+function setEdits(slot, edits) {
+  const s = st.slots[slot];
+  undo.push({ slot, preset: s.preset, edits: structuredClone(s.edits) });
+  if (undo.length > 200) undo.shift();
+  s.edits = edits;
+  regen(slot);
+}
+
+function onEdit(key, pieceId, pe) {
+  const slot = key.slice(0, key.indexOf(':')), s = st.slots[slot];
+  const e = structuredClone(s.edits);
+  if (pe) e[pieceId] = pe; else delete e[pieceId];
+  setEdits(slot, e);
+}
+
+function undoEdit() {
+  const u = undo.pop();
+  if (!u) return;
+  const s = st.slots[u.slot];
+  if (s.preset !== u.preset) return;
+  s.edits = u.edits;
+  regen(u.slot);
+}
+
+function syncEditBar() {
+  const any = SLOTS.some(([k]) => Object.keys(st.slots[k].edits).length);
+  $('pat-undo').disabled = !undo.length;
+  $('pat-reset-all').disabled = !any;
+  $('pat-reset-piece').disabled = !(editSel && st.slots[editSel.slot].edits[editSel.id]);
 }
 
 // ------------------------------------------------------------------------------------------------ M3 mesh + arrange
@@ -183,7 +229,7 @@ function meshRequest() {
   for (const [slot] of SLOTS) {
     const s = st.slots[slot];
     // the params on screen (already fitted when "Fit to body" was used), so 2D and 3D show the same garment
-    if (s.preset && s.result) gs.push({ preset: s.preset, params: s.params, fit: false, slot });
+    if (s.preset && s.result) gs.push({ preset: s.preset, params: s.params, fit: false, slot, edits: editsOf(s) });
   }
   return { job: st.job, garments: gs, spacing: mesh.spacing, style: mesh.style, layering: true, figure: st.figure === 'any' ? null : st.figure };
 }
@@ -326,6 +372,21 @@ export const Garments = {
     for (const [id, opt] of [['pat-edges', 'edges'], ['pat-seams', 'seams'], ['pat-grid', 'grid'], ['pat-mesh', 'mesh']]) {
       $(id).onchange = () => view.setOption(opt, $(id).checked);
     }
+    // shape editing (2D view)
+    view.onEdit = onEdit;
+    view.onUndo = undoEdit;
+    view.onSelect = (key, id) => { editSel = key ? { slot: key.slice(0, key.indexOf(':')), id } : null; syncEditBar(); };
+    $('pat-edit').onchange = () => { $('pat-editbar').hidden = !$('pat-edit').checked; view.setEditing($('pat-edit').checked); };
+    $('pat-undo').onclick = undoEdit;
+    $('pat-reset-piece').onclick = () => {
+      if (!editSel) return;
+      const e = structuredClone(st.slots[editSel.slot].edits);
+      delete e[editSel.id];
+      setEdits(editSel.slot, e);
+    };
+    $('pat-reset-all').onclick = () => {
+      for (const [k] of SLOTS) if (Object.keys(st.slots[k].edits).length) setEdits(k, {});
+    };
     // mesh section
     $('mesh-sp').oninput = () => {
       mesh.spacing = +$('mesh-sp').value; $('mesh-spval').textContent = mesh.spacing.toFixed(1) + ' cm';

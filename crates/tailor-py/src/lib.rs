@@ -413,19 +413,22 @@ fn default_params<'py>(py: Python<'py>, preset_id: &str) -> PyResult<Bound<'py, 
     to_py(py, &s)
 }
 
-/// Generate a garment: JSON string {preset, label, slot, params, frame, outline, validation}.
-/// `params` overrides the defaults by name; `frame` = {underarm_y, shoulder_x, shoulder_y, neck_y} (missing = dress form).
+/// Generate a garment: JSON string {preset, label, slot, params, frame, outline, validation, ctrl_src}.
+/// `params` overrides the defaults by name; `frame` = {underarm_y, shoulder_x, shoulder_y, neck_y} (missing = dress form);
+/// `edits` = JSON of the 2D view's manual shape edits (see tailor_pattern::edits).
 #[pyfunction]
-#[pyo3(signature = (preset_id, params=None, frame=None))]
+#[pyo3(signature = (preset_id, params=None, frame=None, edits=None))]
 fn make_pattern(
     py: Python<'_>,
     preset_id: &str,
     params: Option<HashMap<String, f32>>,
     frame: Option<HashMap<String, f32>>,
+    edits: Option<&str>,
 ) -> PyResult<String> {
     let f = frame_from(frame)?;
     let p = params_from(params);
-    let r = py.detach(|| tailor_pattern::make_pattern(preset_id, &p, &f)).map_err(verr)?;
+    let e = tailor_pattern::edits::parse_edits(edits.unwrap_or("")).map_err(verr)?;
+    let r = py.detach(|| tailor_pattern::make_pattern_edited(preset_id, &p, &f, &e)).map_err(verr)?;
     serde_json::to_string(&r).map_err(ser_err)
 }
 
@@ -521,10 +524,16 @@ impl PyBodyShape {
 
 /// SGarment JSON of a preset (parameters over the defaults, drafted on `frame`): input of `build_garments`.
 #[pyfunction]
-#[pyo3(signature = (preset_id, params=None, frame=None))]
-fn make_garment_json(preset_id: &str, params: Option<HashMap<String, f32>>, frame: Option<HashMap<String, f32>>) -> PyResult<String> {
+#[pyo3(signature = (preset_id, params=None, frame=None, edits=None))]
+fn make_garment_json(
+    preset_id: &str,
+    params: Option<HashMap<String, f32>>,
+    frame: Option<HashMap<String, f32>>,
+    edits: Option<&str>,
+) -> PyResult<String> {
     let f = frame_from(frame)?;
-    let g = tailor_pattern::generate(preset_id, &params_from(params), &f).map_err(verr)?;
+    let e = tailor_pattern::edits::parse_edits(edits.unwrap_or("")).map_err(verr)?;
+    let (g, _) = tailor_pattern::generate_edited(preset_id, &params_from(params), &f, &e).map_err(verr)?;
     serde_json::to_string(&g).map_err(ser_err)
 }
 
