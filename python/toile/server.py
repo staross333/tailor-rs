@@ -18,6 +18,9 @@ Routes
                                                     -> meshed + arranged garments (binary, see `garments`)
     GET /api/m3check?job=                           M3 numbers: counts vs the Unity fixtures, mesh quality, arranged shirt + skirt
     WS  /ws/wave                                    M0 stream test
+    GET/POST /api/blender                           Blender used for the export (found / saved path), default folder
+    POST /api/export/reveal, /api/export/open       show an exported .blend in the file browser / open it in Blender
+    (the export itself is the `export` command of /ws/sim: toile.export + blender_export.py)
 
 Binary body layout (all little-endian), GET /api/body/{job_id}:
     uint32  header_len
@@ -942,6 +945,8 @@ class SimWorker(threading.Thread):
                     self.game.set_weights(*self._game_weights(c))
             elif cmd == "game_stop":
                 self._game_stop()
+            elif cmd == "export":
+                self._export(c)
             elif cmd == "rec_frame":
                 r = self.rec
                 if r is not None and r["frames"]:
@@ -1066,6 +1071,37 @@ class SimWorker(threading.Thread):
         msg = json.loads(_skins[token][4:4 + struct.unpack("<I", _skins[token][:4])[0]])
         msg["type"] = "skin"
         self.msgs.append(msg)
+
+    # ---- Export tab: gather here (worker thread: the Rust objects), then Blender writes the .blend on its own thread
+    def _export(self, c: dict):
+        from . import export as ex
+        # errors go back as export messages: the generic handler would also pause the simulation
+        try:
+            blender = ex.find_blender()["path"]
+            if not blender:
+                raise ValueError("Blender not found: set its path in the Export tab")
+            if getattr(self, "_exporting", False):
+                raise ValueError("an export is already running")
+            t0 = time.perf_counter()
+            arrays, meta = ex.gather(self, c, nearest_vertex, get_entry, get_clip, build_cached)
+        except Exception as e:
+            self.msgs.append({"type": "export", "state": "error", "message": getattr(e, "detail", None) or str(e)})
+            return
+        out = c.get("path") or os.path.join(ex.default_dir(), "toile.blend")
+        self._exporting = True
+        self.msgs.append({"type": "export", "state": "running", "gather_ms": (time.perf_counter() - t0) * 1000})
+
+        def run():
+            try:
+                res = ex.write_blend(blender, arrays, meta, out)
+                self.msgs.append({"type": "export", "state": "done", "path": res["path"], "ms": res["ms"],
+                                  "warnings": meta["warnings"]})
+            except Exception as e:  # Blender's own error text goes back to the page
+                self.msgs.append({"type": "export", "state": "error", "message": str(e)})
+            finally:
+                self._exporting = False
+
+        threading.Thread(target=run, daemon=True, name="blender-export").start()
 
     # ---- live game cloth (Retopo tab): engine-style cloth on the game mesh, looping a clip in real time
     GAME_FLAG = 0x40000000          # binary frame header: GAME_FLAG | clip frame, then u32 M, f32 pos[M*3] (no strain)
@@ -1303,6 +1339,50 @@ def skin_route(token: str):
     if b is None:
         raise HTTPException(404, "unknown skin token (skin again)")
     return Response(b, media_type="application/octet-stream")
+
+
+# ------------------------------------------------------------------------------------------------ Export tab: Blender
+class BlenderPath(BaseModel):
+    path: str
+
+
+class FilePath(BaseModel):
+    path: str
+
+
+@app.get("/api/blender")
+def blender_get():
+    """The Blender used for export ({path: null} = not found: the page asks for it) and the default export folder."""
+    from . import export as ex
+    return {**ex.find_blender(), "default_dir": ex.default_dir()}
+
+
+@app.post("/api/blender")
+def blender_set(req: BlenderPath):
+    from . import export as ex
+    try:
+        return {**ex.set_blender(req.path), "default_dir": ex.default_dir()}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/export/reveal")
+def export_reveal(req: FilePath):
+    from . import export as ex
+    if not os.path.isfile(req.path):
+        raise HTTPException(404, "file not found")
+    ex.reveal(req.path)
+    return {"ok": True}
+
+
+@app.post("/api/export/open")
+def export_open(req: FilePath):
+    from . import export as ex
+    b = ex.find_blender()["path"]
+    if not b or not os.path.isfile(req.path):
+        raise HTTPException(404, "Blender or file not found")
+    ex.open_in_blender(b, req.path)
+    return {"ok": True}
 
 
 # ------------------------------------------------------------------------------------------------ debug API (curl)

@@ -5,6 +5,8 @@ import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer
 import { Garments } from '/garments.js';
 import { Sim } from '/sim.js';
 import { Retopo } from '/retopo.js';
+import { Materials } from '/materials.js';
+import { Export } from '/export.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -666,14 +668,17 @@ const garmentGroup = new THREE.Group();
 scene.add(garmentGroup);
 let garmentMesh = null, garmentWire = null, garmentSeams = null, garmentData = null, garmentColors0 = null;
 
-function pieceColorTable(hdr) {
-  // one colour per global piece: the piece's own colour when set (alpha > 0), else a hue per garment varied per piece
+function pieceColorTable(m) {
+  // one colour per global piece: its material (Material tab), else the piece's own colour when set (alpha > 0), else a
+  // hue per garment varied per piece
   const cols = [];
-  hdr.garments.forEach((g, gi) => {
+  m.hdr.garments.forEach((g, gi) => {
     const base = [0.58, 0.08, 0.35, 0.82][gi % 4];
+    const s = m.slots && m.slots[gi], key = s ? s.slot + ':' + s.preset : '';
     g.pieces.forEach((_, pi) => {
-      const pc = g.piece_colors[pi];
-      if (pc && pc[3] > 0) cols.push(new THREE.Color(pc[0], pc[1], pc[2]));
+      const pc = g.piece_colors[pi], mc = Materials.colorOf(key, pi);
+      if (mc) cols.push(new THREE.Color().setRGB(mc[0], mc[1], mc[2], THREE.SRGBColorSpace));
+      else if (pc && pc[3] > 0) cols.push(new THREE.Color(pc[0], pc[1], pc[2]));
       else cols.push(new THREE.Color().setHSL((base + 0.045 * (pi % 5)) % 1, 0.55, 0.40 + 0.07 * (pi % 4)));
     });
   });
@@ -692,6 +697,19 @@ function applyGarmentToggles() {
 }
 for (const id of ['g3d-show', 'g3d-transp', 'g3d-wire', 'g3d-seams']) $(id).onchange = applyGarmentToggles;
 
+function fillPieceColors(m, c) {
+  const cols = pieceColorTable(m);
+  for (let i = 0; i < m.hdr.vcount; i++) { const k = cols[m.pid[i]]; c[3 * i] = k.r; c[3 * i + 1] = k.g; c[3 * i + 2] = k.b; }
+}
+
+// Material tab changed: new piece colours on the cloth (a strain / motion overlay repaints over them on its next frame)
+document.addEventListener('tailor:materials', () => {
+  if (!garmentMesh || !garmentData) return;
+  fillPieceColors(garmentData, garmentColors0);
+  const ca = garmentMesh.geometry.attributes.color;
+  if (!$('sim-strain').checked && !$('rec-dev').checked) { ca.array.set(garmentColors0); ca.needsUpdate = true; }
+});
+
 function showGarmentMesh(m) {
   clearGroup(garmentGroup);
   garmentMesh = garmentWire = garmentSeams = null;
@@ -699,8 +717,8 @@ function showGarmentMesh(m) {
   const V = m.hdr.vcount;
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(m.pos, 3));
-  const cols = pieceColorTable(m.hdr), c = new Float32Array(V * 3);
-  for (let i = 0; i < V; i++) { const k = cols[m.pid[i]]; c[3 * i] = k.r; c[3 * i + 1] = k.g; c[3 * i + 2] = k.b; }
+  const c = new Float32Array(V * 3);
+  fillPieceColors(m, c);
   geo.setAttribute('color', new THREE.BufferAttribute(c, 3));
   geo.setIndex(new THREE.BufferAttribute(m.tris, 1));
   geo.computeVertexNormals();
@@ -787,3 +805,9 @@ Debug.init({
 
 loadInfo();
 Garments.init();
+Materials.init({ patternView: () => Garments.patternView() });
+Export.init({
+  request: () => Garments.request(),
+  materials: () => Materials.forExport(garmentData),
+  skinned: () => !!Retopo.state.skin,
+});

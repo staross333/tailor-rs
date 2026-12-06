@@ -15,7 +15,9 @@ const R = {
 };
 
 const simcmd = (detail) => document.dispatchEvent(new CustomEvent('tailor:simcmd', { detail }));
-const weights = () => ({ lo_cm: +$('rt-lo').value, hi_cm: +$('rt-hi').value, max_dist_cm: +$('rt-maxd').value });
+const fullSkin = () => $('rt-fullskin').checked;
+// fully skinned: max distance 0 pins every game vertex to its skinned position (server: weight x max distance)
+const weights = () => ({ lo_cm: +$('rt-lo').value, hi_cm: +$('rt-hi').value, max_dist_cm: fullSkin() ? 0 : +$('rt-maxd').value });
 
 // ---- live game cloth
 function gameButtons() {
@@ -65,14 +67,13 @@ function onGame(m) {
     $('rt-gsim-info').textContent = m.error;
   } else if (m.state === 'start') {
     R.live = true; R.starting = false;
-    $('rt-gsim-info').textContent = `${m.clip}${m.in_place ? ' (in place)' : ''}: ${m.dynamic}/${m.particles} vertices simulated, ` +
-      `${m.frames} clip frames · setup ${m.setup_ms.toFixed(0)} ms`;
+    R.gameClip = `${m.clip}${m.in_place ? ' (in place)' : ''}`;
+    $('rt-gsim-info').textContent = `playing ${R.gameClip}`;
   } else if (m.state === 'stats') {
     if (!R.live) return;
-    const bake = m.baked < m.frames ? ` · first loop: body fields ${m.baked}/${m.frames} (${m.bake_ms.toFixed(0)} ms each)` : '';
-    $('rt-gsim-info').textContent = `${m.fps.toFixed(0)} / ${m.clip_fps} fps · ${m.backend.toUpperCase()} ${m.ms_frame.toFixed(1)} ms per sim frame ` +
-      `(${m.substeps} substeps) · ${m.dynamic}/${m.particles} simulated · strain avg ${(m.avg_strain * 100).toFixed(1)}%, ` +
-      `inside body ${(m.penetration_frac * 100).toFixed(1)}%${bake}`;
+    R.lastStats = m;                                    // full numbers for debugging: Retopo.state.lastStats
+    const warm = m.baked < m.frames ? ` · first loop, preparing ${Math.round(100 * m.baked / m.frames)}%` : '';
+    $('rt-gsim-info').textContent = `playing ${R.gameClip} · ${m.fps.toFixed(0)} / ${m.clip_fps} fps${warm}`;
   } else if (m.state === 'stopped') {
     const was = R.live;
     R.live = R.starting = false;
@@ -115,13 +116,12 @@ function applyBodyMask(on) {
   const want = ok ? h : null;
   if (g.userData.maskOf === want) return;
   g.userData.maskOf = want;
-  if (!want) { g.setIndex(full); $('rt-hideinfo').textContent = ''; return; }
+  if (!want) { g.setIndex(full); return; }
   const src = full.array, keep = [];
   for (let t = 0; t < src.length; t += 3) {
     if (!(h[src[t]] && h[src[t + 1]] && h[src[t + 2]])) keep.push(src[t], src[t + 1], src[t + 2]);
   }
   g.setIndex(new R.ctx.THREE.BufferAttribute(new Uint32Array(keep), 1));
-  $('rt-hideinfo').textContent = ` ${((1 - keep.length / src.length) * 100).toFixed(0)}% of the body triangles hidden`;
 }
 
 /** The skin belongs to the shown game mesh (same vertex count and size)? */
@@ -144,8 +144,7 @@ async function onSkin(m) {
     if (!r.ok) throw new Error(r.status + ' ' + (await r.text()));
     R.skin = parseSkin(await r.arrayBuffer());
     const h = R.skin.hdr;
-    $('rt-skin-info').textContent = `measured on ${h.clip}${h.in_place ? ' (in place)' : ''}: ${h.mcount} vertices x ${h.frames} frames, ` +
-      `${h.influences} bones max · ${h.ms.toFixed(0)} ms`;
+    $('rt-skin-info').textContent = `skinned on ${h.clip}${h.in_place ? ' (in place)' : ''}`;
     if (!$('rt-clip').value) { $('rt-clip').value = h.clip; $('rt-inplace').checked = h.in_place; }
     $('rt-gsim-info').textContent = 'skinned: play the game cloth';
     updateWeights();
@@ -159,9 +158,13 @@ function updateWeights() {
   $('rt-loval').textContent = (+$('rt-lo').value).toFixed(1) + ' cm';
   $('rt-hival').textContent = (+$('rt-hi').value).toFixed(1) + ' cm';
   $('rt-maxdval').textContent = $('rt-maxd').value + ' cm';
+  const full = fullSkin();
+  for (const id of ['rt-lo', 'rt-hi', 'rt-maxd']) { $(id).disabled = full; $(id).parentElement.classList.toggle('off', full); }
   if (R.live) simcmd({ cmd: 'game_params', ...weights() });
   if (!R.skin) { R.w = null; $('rt-wstats').textContent = ''; recolor(); return; }
-  const lo = +$('rt-lo').value / 100, hi = Math.max(+$('rt-hi').value / 100, lo + 1e-3), d = R.skin.dev, M = R.skin.M;
+  const M = R.skin.M;
+  if (full) { R.w = new Float32Array(M); $('rt-wstats').textContent = 'all vertices skinned'; recolor(); return; }
+  const lo = +$('rt-lo').value / 100, hi = Math.max(+$('rt-hi').value / 100, lo + 1e-3), d = R.skin.dev;
   R.w = new Float32Array(M);
   let n0 = 0, n1 = 0;
   for (let i = 0; i < M; i++) {
@@ -171,8 +174,7 @@ function updateWeights() {
     if (w <= 0) n0++; else if (w >= 1) n1++;
   }
   const pc = (x) => (100 * x / M).toFixed(0) + '%';
-  $('rt-wstats').textContent = `game vertices: ${pc(n0)} skinned only, ${pc(M - n0 - n1)} blended, ${pc(n1)} fully simulated ` +
-    `(sim distance median ${R.skin.hdr.p50_cm.toFixed(1)} cm, max ${R.skin.hdr.max_cm.toFixed(1)} cm)`;
+  $('rt-wstats').textContent = `${pc(n0)} skinned · ${pc(M - n0 - n1)} blended · ${pc(n1)} simulated`;
   recolor();
 }
 
@@ -368,19 +370,12 @@ function maps2d() {
   return out;
 }
 
+/** Only what needs the user's attention: pieces whose quad layout failed. The full per piece stats stay in
+ *  Retopo.state.data.hdr.stats (debug bridge / console). */
 function summary() {
-  const d = R.data;
-  if (!d) { $('rt-summary').textContent = ''; return; }
-  const lines = [];
-  for (const g of d.hdr.stats.garments) {
-    lines.push(`${g.id}: ${g.quads} quads, ${g.patches} patches, ${g.vertices} verts (${g.seam_pairs} seam pairs)`);
-    for (const p of g.pieces) {
-      const fl = [p.symmetric ? 'symmetric' : '', p.fallback ? p.fallback + ' fallback' : '', p.invalid ? p.invalid + ' INVALID' : ''].filter(Boolean).join(', ');
-      lines.push(`  ${p.id}: ${p.quads}q ${p.patches}p${fl ? ' (' + fl + ')' : ''}`);
-    }
-    if (g.locator_clamped || g.locator_unbound) lines.push(`  locator: ${g.locator_clamped} outside their piece mesh (clamped), ${g.locator_unbound} unbound`);
-  }
-  $('rt-summary').textContent = lines.join('\n');
+  const d = R.data, bad = [];
+  if (d) for (const g of d.hdr.stats.garments) for (const p of g.pieces) if (p.invalid) bad.push(`${g.id} / ${p.id}`);
+  $('rt-summary').textContent = bad.length ? `⚠ invalid quads on ${bad.join(', ')}: try another game mesh size` : '';
 }
 
 async function build() {
@@ -405,7 +400,8 @@ async function build() {
       applyView(); applyFlat(); summary(); recolor();
       if (R.skin && !skinOk()) $('rt-skin-info').textContent = 'game mesh changed: skin again';
       gameButtons();
-      info.textContent = `${data.hdr.mcount} vertices, ${data.hdr.qcount} quads at ${data.hdr.spacing_cm.toFixed(1)} cm · server ${data.hdr.stats.build_ms.toFixed(0)} ms, total ${(performance.now() - t0).toFixed(0)} ms`;
+      info.textContent = `${data.hdr.mcount.toLocaleString()} vertices · ${data.hdr.qcount.toLocaleString()} quads`;
+      info.title = `server ${data.hdr.stats.build_ms.toFixed(0)} ms, total ${(performance.now() - t0).toFixed(0)} ms`;
     }
   } catch (e) {
     info.textContent = 'retopo error: ' + e;
@@ -436,6 +432,8 @@ export const Retopo = {
     $('rt-skin').onclick = requestSkin;
     document.addEventListener('tailor:skin', (e) => onSkin(e.detail));
     for (const id of ['rt-lo', 'rt-hi', 'rt-maxd']) $(id).oninput = updateWeights;
+    $('rt-fullskin').onchange = updateWeights;
+    updateWeights();                                    // slider state of the "fully skinned" box (browsers keep it on reload)
     $('rt-wcol').onchange = recolor;
     $('rt-hidebody').onchange = applyView;
     $('rt-clip').onmousedown = syncClips;

@@ -141,12 +141,16 @@ function onMessage(ev) {
     $('rec-dev').disabled = false;
   } else if (m.type === 'skin') {
     document.dispatchEvent(new CustomEvent('tailor:skin', { detail: m }));
+  } else if (m.type === 'export') {
+    document.dispatchEvent(new CustomEvent('tailor:export', { detail: m }));
+    return;
   } else if (m.type === 'game') {
     if (m.state === 'start') S.game = true; else if (m.state === 'stopped') S.game = false;
     document.dispatchEvent(new CustomEvent('tailor:game', { detail: m }));
   } else if (m.type === 'error') {
     if (m.message.startsWith('skin:')) document.dispatchEvent(new CustomEvent('tailor:skin', { detail: { error: m.message } }));
     if (m.message.startsWith('game_')) document.dispatchEvent(new CustomEvent('tailor:game', { detail: { error: m.message } }));
+    if (m.message.startsWith('export:')) { document.dispatchEvent(new CustomEvent('tailor:export', { detail: { error: m.message } })); return; }
     setInfo('error: ' + m.message);
     S.running = false;
     buttons();
@@ -221,8 +225,9 @@ export const Sim = {
     // other tabs talk to the simulation worker through events (retopo.js: skin)
     document.addEventListener('tailor:simcmd', (e) => {
       if (!S.ready) {
-        const ev = String(e.detail.cmd).startsWith('game_') ? 'tailor:game' : 'tailor:skin';
-        if (e.detail.cmd !== 'game_stop') document.dispatchEvent(new CustomEvent(ev, { detail: { error: 'no simulation: drape first (Tailor tab)' } }));
+        const c = String(e.detail.cmd);
+        const ev = c.startsWith('game_') ? 'tailor:game' : c === 'export' ? 'tailor:export' : 'tailor:skin';
+        if (c !== 'game_stop') document.dispatchEvent(new CustomEvent(ev, { detail: { error: 'no simulation: drape first (Tailor tab, Simulate)' } }));
         return;
       }
       send(e.detail);

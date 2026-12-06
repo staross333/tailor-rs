@@ -102,6 +102,24 @@ If maturin complains that both `VIRTUAL_ENV` and `CONDA_PREFIX` are set, clear `
 http://127.0.0.1:8770/). somax-char is expected next to this repo (`../somax-char`; override with env `SOMAX_CHAR`):
 jobs are read from its `jobs` folder (override with env `SOMA_JOBS`), animation clips from `data/anims`.
 
+## Material and Export tabs
+
+**Material**: a material is a colour for now. Pick one, then click pieces in the pattern view to fill them (click again
+to clear, shift-click for the whole garment). Palettes come from colour harmonies of a base colour (complementary,
+analogous, triadic, split complementary, tetradic, monochromatic) or fixed sets. The fills show in 2D and on the 3D
+cloth and are kept in the browser (localStorage).
+
+**Export**: writes a `.blend` through Blender run headless (`python/toile/export.py` gathers the data on the simulation
+worker, `python/toile/blender_export.py` builds the scene inside Blender). Blender is looked up in the saved path,
+`$TOILE_BLENDER` / `$BLENDER`, `PATH`, the Windows uninstall registry and the usual install folders; when none works the
+tab asks for the path, saved in `%APPDATA%\Toile\config.json` (`~/.config/toile` elsewhere). Content: one object per
+garment (game quads or simulation triangles, drape on the A-pose, pattern UVs with 1 UV unit = 1 m of fabric, one
+material per colour), the body (optionally cut under the clothes when the game mesh is skinned), an armature from the bind
+matrices with the skin weights (Retopo skin for the game mesh when available, else the body weights under the cloth), and
+an animation clip as an action; the cloth either follows the rig or plays the recorded simulation (absolute shape keys).
+Needs a drape (Tailor tab, Simulate). Check: `python tests/export_blend.py [job] [clip]` (posed body in Blender = LBS to
+< 0.01 mm, baked frames exact).
+
 ## Layout
 
 - `crates/tailor-geom` - geometry (TriMesh, grid, vertex normals, polygon triangulation)

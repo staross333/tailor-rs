@@ -38,6 +38,8 @@ window.addEventListener('error', (e) => {
     <button data-tab="tailor" class="on">tailor</button>
     <button data-tab="animate">animate</button>
     <button data-tab="retopo">retopo</button>
+    <button data-tab="material">material</button>
+    <button data-tab="export">export</button>
   </nav>
   <span class="spacer"></span>
   <button id="theme-btn" title="switch light / dark">◐ dark</button>
@@ -183,21 +185,19 @@ window.addEventListener('error', (e) => {
       <select id="rt-view" style="flex:1;min-width:0"><option value="off">off</option><option value="wire">wireframe on the cloth</option>
         <option value="patches" selected>patches (retopo mesh, cloth hidden)</option><option value="both">patches + wireframe</option></select></div>
     <div class="row"><button id="rt-build" class="small">Rebuild</button><span id="rt-info" class="mut small">build the garments first (Tailor tab, load a body)</span></div>
-    <div id="rt-summary" class="mut small mono"></div>
-    <p class="mut small">The game mesh is made on the flat pattern pieces (axis-aligned quad patches, seams and mirrored sides get equal segment
-      counts) and follows the cloth: every game vertex is a barycentric point of a simulation triangle of its piece, posed in the
-      browser from the cloth positions (live simulation or recording) and lifted 4 mm along its normal.</p>
+    <div id="rt-summary" class="mut small"></div>
 
     <h2>Skinning (export prep)</h2>
-    <div class="row"><button id="rt-skin">Skin to body</button><span id="rt-skin-info" class="mut small">needs a cloth recording (Animate tab)</span></div>
-    <div class="sl"><div class="sl-h"><span>Skinned below</span><span class="mono" id="rt-loval">2.0 cm</span></div>
+    <div class="row"><button id="rt-skin" title="skin weights from the body under the cloth; needs a cloth recording (Animate tab) to measure how far the cloth moves from the skinning">Skin to body</button><span id="rt-skin-info" class="mut small">needs a cloth recording (Animate tab)</span></div>
+    <div class="row"><label title="every game vertex follows the skinning, nothing is simulated"><input type="checkbox" id="rt-fullskin"> fully skinned (no simulation)</label></div>
+    <div class="sl" title="vertices that stay closer than this to the skinning in the recording are skinned only"><div class="sl-h"><span>Skinned below</span><span class="mono" id="rt-loval">2.0 cm</span></div>
       <input type="range" id="rt-lo" min="0.5" max="10" step="0.5" value="2"></div>
-    <div class="sl"><div class="sl-h"><span>Simulated from</span><span class="mono" id="rt-hival">6.0 cm</span></div>
+    <div class="sl" title="vertices that move further than this from the skinning are fully simulated (blended in between)"><div class="sl-h"><span>Simulated from</span><span class="mono" id="rt-hival">6.0 cm</span></div>
       <input type="range" id="rt-hi" min="1" max="20" step="0.5" value="6"></div>
-    <div class="sl"><div class="sl-h"><span>Max distance (sim weight 1)</span><span class="mono" id="rt-maxdval">10 cm</span></div>
+    <div class="sl" title="how far a fully simulated vertex may move away from its skinned position"><div class="sl-h"><span>Max distance</span><span class="mono" id="rt-maxdval">10 cm</span></div>
       <input type="range" id="rt-maxd" min="1" max="30" step="1" value="10"></div>
     <div class="row"><label><input type="checkbox" id="rt-wcol"> colour by sim weight (blue = skinned, red = simulated)</label></div>
-    <div class="row"><label><input type="checkbox" id="rt-hidebody" checked> hide the body under the clothes</label><span id="rt-hideinfo" class="mut small"></span></div>
+    <div class="row"><label><input type="checkbox" id="rt-hidebody" checked> hide the body under the clothes</label></div>
     <div id="rt-wstats" class="mut small"></div>
 
     <h2>Game cloth (live)</h2>
@@ -207,17 +207,45 @@ window.addEventListener('error', (e) => {
     </div>
     <div class="row"><button id="rt-gsim" disabled>▶ Play game cloth</button><button id="rt-gstop" disabled>■ Stop</button></div>
     <div id="rt-gsim-info" class="mut small"></div>
-    <p class="mut small">Game vertices touching the body take the skin weights of the body surface under them in the A-pose (the
-      bind pose, where the cloth was draped), so they move exactly like the skin; loose cloth (a skirt) gets weights
-      interpolated over the cloth from the touching part, smoothed; 4 bones max. The bind is pushed out to 8 mm from the body.
-      Body triangles covered by the game mesh in every frame of the recording (skin kept along the neck, sleeve ends and hems)
-      are hidden, as games do: whatever the skinning does at the shoulder folds, the body cannot show through the cloth there.
-      The cloth recording (Animate tab) measures how far the
-      simulated cloth gets from that skinning, which gives each vertex a simulation weight: 0 below "skinned below", 1 from
-      "simulated from" (smooth in between). The live game cloth runs the same solver (GPU) on the game mesh the way an engine
-      drives cloth, looping the clip in real time: weight-0 vertices follow the skinning, the others are simulated within
-      weight x max distance of their skinned position, colliding with the body. The sliders act live. The first loop is slower
-      (the body collision field of each clip frame is baked once).</p>
+  </div>
+  <div class="tab" id="tab-material" hidden>
+    <h2>Materials</h2>
+    <div id="mt-list" class="swatches"></div>
+    <div class="row"><input type="text" id="mt-name" style="flex:1" placeholder="name"><input type="color" id="mt-color" title="colour">
+      <button id="mt-del" class="small ghost" title="delete this material">Delete</button></div>
+    <div class="mut small">Click a piece in the pattern to fill it with the selected material (click again to clear,
+      shift-click for the whole garment).</div>
+    <div class="row"><button id="mt-fillall" class="small">Fill all pieces</button><button id="mt-clear" class="small ghost">Clear all</button></div>
+
+    <h2>Palette</h2>
+    <div class="row"><select id="mt-harmony" style="flex:1"></select><input type="color" id="mt-base" value="#3d5a80" title="base colour"></div>
+    <div id="mt-preview" class="swatches preview"></div>
+    <div class="row"><button id="mt-apply" class="small" title="the material colours become this palette (filled pieces keep their material)">Use palette</button></div>
+  </div>
+  <div class="tab" id="tab-export" hidden>
+    <h2>Blender</h2>
+    <div class="row"><span id="ex-blender" class="mut small" style="flex:1">looking for Blender...</span><button id="ex-bchange" class="small ghost" hidden>Change</button></div>
+    <div class="row" id="ex-bpath-row" hidden><input type="text" id="ex-bpath" style="flex:1" placeholder="C:\Program Files\Blender Foundation\Blender 4.2\blender.exe">
+      <button id="ex-bset" class="small">Set</button></div>
+
+    <h2>Content</h2>
+    <div class="row"><span class="mut" style="flex:0 0 64px">Garments</span>
+      <select id="ex-mesh" style="flex:1"><option value="game">Game mesh (quads, Retopo size)</option><option value="sim">Simulation mesh (triangles)</option></select></div>
+    <div class="row"><label><input type="checkbox" id="ex-body" checked> body</label>
+      <label title="remove the body under the clothes (needs the game mesh skinned in the Retopo tab)"><input type="checkbox" id="ex-hide" checked> cut under the clothes</label></div>
+    <div class="row"><label><input type="checkbox" id="ex-rig" checked> rig (armature + skin weights)</label></div>
+    <div class="row"><span class="mut" style="flex:0 0 64px">Animation</span>
+      <select id="ex-clip" style="flex:1"><option value="">(none)</option></select>
+      <label style="flex:0 0 auto"><input type="checkbox" id="ex-inplace" checked> in place</label></div>
+    <div class="row"><span class="mut" style="flex:0 0 64px">Cloth</span>
+      <select id="ex-cloth" style="flex:1"><option value="skinned">follows the rig (skinned)</option><option value="baked">baked from the recording</option></select></div>
+
+    <h2>File</h2>
+    <div class="row"><input type="text" id="ex-path" style="flex:1" placeholder="...\toile.blend"></div>
+    <div id="ex-info" class="mut small"></div>
+    <div class="row"><button id="ex-go">Export .blend</button></div>
+    <div id="ex-status" class="mut small"></div>
+    <div class="row" id="ex-after" hidden><button id="ex-open" class="small">Open in Blender</button><button id="ex-reveal" class="small ghost">Show in folder</button></div>
   </div>
 </div>
 </section>
