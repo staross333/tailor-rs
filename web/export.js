@@ -2,6 +2,7 @@
 // (found by the server, or the path the user gives here) writes the file. See python/toile/export.py.
 const $ = (id) => document.getElementById(id);
 const STORE = 'toile-export';
+const CHECKS = ['ex-body', 'ex-hide', 'ex-base', 'ex-lods', 'ex-rig', 'ex-inplace'];
 
 const E = { ctx: null, blender: null, defaultDir: '', rec: null, last: null, busy: false, timer: 0 };
 
@@ -51,6 +52,8 @@ async function setBlender() {
 }
 
 function defaultPath() {
+  const p = E.ctx.project && E.ctx.project();       // the open project: its folder, named after it
+  if (p) return p.dir + (p.dir.includes('\\') ? '\\' : '/') + p.name + '.blend';
   const req = E.ctx.request();
   const name = req ? req.garments.map((g) => g.preset).join('_') : 'toile';
   const sep = E.defaultDir.includes('\\') ? '\\' : '/';
@@ -70,6 +73,7 @@ function syncClips() {
 function buttons() {
   const rig = $('ex-rig').checked, body = $('ex-body').checked, game = $('ex-mesh').value === 'game';
   $('ex-hide').disabled = !body || !game;
+  $('ex-lods').disabled = !body || !$('ex-base').checked;
   $('ex-clip').disabled = !rig;
   $('ex-inplace').disabled = !rig || !$('ex-clip').value;
   $('ex-cloth').disabled = !rig || !$('ex-clip').value;
@@ -88,7 +92,7 @@ function buttons() {
 function savePrefs() {
   const p = {};
   for (const id of ['ex-mesh', 'ex-cloth', 'ex-path']) p[id] = $(id).value;
-  for (const id of ['ex-body', 'ex-hide', 'ex-rig', 'ex-inplace']) p[id] = $(id).checked;
+  for (const id of CHECKS) p[id] = $(id).checked;
   localStorage.setItem(STORE, JSON.stringify(p));
 }
 
@@ -96,7 +100,7 @@ function loadPrefs() {
   try {
     const p = JSON.parse(localStorage.getItem(STORE) || '{}');
     for (const id of ['ex-mesh', 'ex-cloth', 'ex-path']) if (p[id] != null) $(id).value = p[id];
-    for (const id of ['ex-body', 'ex-hide', 'ex-rig', 'ex-inplace']) if (p[id] != null) $(id).checked = p[id];
+    for (const id of CHECKS) if (p[id] != null) $(id).checked = p[id];
   } catch { /* defaults */ }
 }
 
@@ -110,7 +114,7 @@ function doExport() {
   const rig = $('ex-rig').checked, clip = rig ? $('ex-clip').value : '';
   simcmd({
     cmd: 'export', path: $('ex-path').value.trim(), mesh: $('ex-mesh').value, retopo_spacing: +$('rt-sp').value,
-    body: $('ex-body').checked, hide_body: $('ex-hide').checked, rig, clip, in_place: $('ex-inplace').checked,
+    body: $('ex-body').checked, hide_body: $('ex-hide').checked, base: $('ex-base').checked, keep_lods: $('ex-lods').checked, rig, clip, in_place: $('ex-inplace').checked,
     baked: !!clip && $('ex-cloth').value === 'baked', ...E.ctx.materials(),
   });
   // no answer at all = the server is older than the page
@@ -136,10 +140,11 @@ function onExport(m) {
 
 export const Export = {
   state: E,
+  defaultPath,
   init(ctx) {
     E.ctx = ctx;
     loadPrefs();
-    for (const id of ['ex-mesh', 'ex-body', 'ex-hide', 'ex-rig', 'ex-clip', 'ex-inplace', 'ex-cloth']) $(id).addEventListener('change', () => { buttons(); savePrefs(); });
+    for (const id of ['ex-mesh', 'ex-clip', 'ex-cloth', ...CHECKS]) $(id).addEventListener('change', () => { buttons(); savePrefs(); });
     $('ex-path').onchange = savePrefs;
     $('ex-clip').onmousedown = syncClips;
     $('ex-bset').onclick = setBlender;

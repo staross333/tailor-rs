@@ -8,10 +8,10 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
-from toile.soma_io import JOBS_ROOT  # noqa: E402
+from toile.soma_io import jobs_root  # noqa: E402
 
 job = sys.argv[1] if len(sys.argv) > 1 else "48a4f2b9"
-z = np.load(os.path.join(JOBS_ROOT, job, "fit", "package.npz"), allow_pickle=False)
+z = np.load(os.path.join(jobs_root(), job, "fit", "package.npz"), allow_pickle=False)
 print({k: (z[k].shape, str(z[k].dtype)) for k in z.files})
 names = [str(s) for s in z["joint_names"]]
 print(len(names), names)

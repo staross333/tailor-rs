@@ -6,7 +6,11 @@ const S = {
   view: null, request: null, ws: null, ready: false, running: false, wantStart: false,
   lastFrame: 0, stats: null, strainOn: false, strain: null, recvT0: 0, recvN: 0, fps: 0, auto: true,
   game: false,                    // the live game cloth (Retopo tab) drives the stream
+  restore: null,                  // project name: put its saved drape (+ recording) on the next simulation built
 };
+
+// project.js: the drape / recording changed (autosave)
+const simChanged = () => document.dispatchEvent(new CustomEvent('tailor:changed', { detail: { what: 'sim' } }));
 
 // milestone checks (CHECKS.md): kept in window.tailorChecks, read them in the browser console
 function chk(id, state, text) {
@@ -50,11 +54,24 @@ function onRec(m) {
     if (!S.strainOn) S.view.setStrain(null);
     $('rec-info').textContent = 'reset: cloth back to its drape on the A-pose';
     document.dispatchEvent(new CustomEvent('tailor:recorded', { detail: null }));
+    simChanged();
+  } else if (m.state === 'restored') {
+    // a project's saved recording: playable at once (select its clip in the Animation section)
+    Object.assign(R, { active: false, done: true, clip: m.clip, inPlace: m.in_place, frames: m.frames, dev: null, devOn: false });
+    $('rec-dev').checked = false; $('rec-dev').disabled = true; $('rec-dev-info').textContent = '';
+    $('rec-info').textContent = `recording of ${m.clip}${m.in_place ? ' (in place)' : ''} from the project: ${m.frames} frames. ` +
+      'Play / scrub in the Animation section above; Reset to go back to the drape.';
+    if ($('clip').value !== m.clip || $('inplace').checked !== m.in_place) {
+      $('clip').value = m.clip; $('inplace').checked = m.in_place;
+      $('clip').dispatchEvent(new Event('change'));
+    }
+    document.dispatchEvent(new CustomEvent('tailor:recorded', { detail: { clip: R.clip, inPlace: R.inPlace, frames: m.frames } }));
   } else {
     Object.assign(R, { active: false, done: m.frames > 0, frames: m.frames });
     $('rec-info').textContent = `${m.state === 'done' ? 'recorded' : 'stopped'}: ${R.clip}${R.inPlace ? ' (in place)' : ''}, ` +
       `${m.frames} frames in ${m.seconds.toFixed(0)} s. Play / scrub in the Animation section above; Reset to go back to the drape.`;
     document.dispatchEvent(new CustomEvent('tailor:recorded', { detail: { clip: R.clip, inPlace: R.inPlace, frames: m.frames } }));
+    simChanged();
   }
   buttons();
 }
@@ -81,7 +98,7 @@ function open(start) {
     S.ready = false;
     setInfo('building the simulation...');
     send({ cmd: 'init', job: req.job, garments: req.garments, spacing: req.spacing, style: req.style, layering: req.layering,
-      figure: req.figure, params: livePrefs(), start });
+      figure: req.figure, params: livePrefs(), start, restore: S.restore });
   };
   if (S.ws && S.ws.readyState <= 1) { if (S.ws.readyState === 1) go(); else S.ws.addEventListener('open', go, { once: true }); return; }
   const ws = new WebSocket(`ws://${location.host}/ws/sim`);
@@ -122,6 +139,13 @@ function onMessage(ev) {
   if (m.type === 'ready') {
     S.ready = true;
     S.running = S.wantStart;
+    const r = m.restored;
+    if (r && (r.ok || r.reason === 'nothing saved')) S.restore = null;   // else: keep it for the mesh of the project's garments
+    if (r && r.ok) {
+      S.running = false;
+      setInfo(`drape from the project (${r.phase})` + (r.rec_frames ? `, recording of ${r.rec_frames} frames` : '') + ': Simulate to continue');
+    }
+    if (r) document.dispatchEvent(new CustomEvent('tailor:simrestored', { detail: r }));
     syncSliders(m.params);
     buttons();
   } else if (m.type === 'stats') {
@@ -139,6 +163,8 @@ function onMessage(ev) {
     $('rec-dev-info').textContent = `motion vs skinning (max over the recording): ${(m.under_1cm * 100).toFixed(0)}% of the cloth ` +
       `stays within 1 cm (skinnable), ${(m.under_2cm * 100).toFixed(0)}% within 2 cm; median ${m.p50_cm.toFixed(1)} cm, max ${m.max_cm.toFixed(1)} cm`;
     $('rec-dev').disabled = false;
+  } else if (m.type === 'saved') {
+    document.dispatchEvent(new CustomEvent('tailor:simsaved', { detail: m }));
   } else if (m.type === 'skin') {
     document.dispatchEvent(new CustomEvent('tailor:skin', { detail: m }));
   } else if (m.type === 'export') {
@@ -202,9 +228,12 @@ export const Sim = {
   state: S,                       // for the debug bridge (debug.js)
   init({ view, request }) {
     S.view = view; S.request = request;
-    $('sim-start').onclick = () => { if (S.ready && !S.running) { send({ cmd: 'start' }); S.running = true; buttons(); } else open(true); };
-    $('sim-pause').onclick = () => { send({ cmd: 'pause' }); S.running = false; buttons(); };
-    $('sim-reset').onclick = () => { send({ cmd: 'reset' }); S.running = false; buttons(); };
+    $('sim-start').onclick = () => {
+      S.restore = null;
+      if (S.ready && !S.running) { send({ cmd: 'start' }); S.running = true; buttons(); } else open(true);
+    };
+    $('sim-pause').onclick = () => { send({ cmd: 'pause' }); S.running = false; buttons(); simChanged(); };
+    $('sim-reset').onclick = () => { S.restore = null; send({ cmd: 'reset' }); S.running = false; buttons(); simChanged(); };
     const bind = (id, fmt, key) => {
       $(id).oninput = () => { $(id + 'val').textContent = fmt(+$(id).value); send({ cmd: 'params', params: { [key]: +$(id).value } }); };
     };
@@ -242,13 +271,30 @@ export const Sim = {
     const clipChanged = () => { if (R.done && !R.active && S.ready && !S.running) send({ cmd: 'pause' }); };
     $('clip').addEventListener('change', clipChanged);
     $('inplace').addEventListener('change', clipChanged);
+    // the Retopo tab works on the fitted drape: stop any playback, body back to the A-pose, cloth back to its drape
+    // (pause publishes the live positions, on the A-pose after a recording)
+    document.addEventListener('tailor:tab', (e) => {
+      if (e.detail.tab !== 'retopo' || R.active || S.game) return;
+      document.dispatchEvent(new CustomEvent('tailor:restpose'));
+      if (S.ready && !S.running) send({ cmd: 'pause' });
+    });
     buttons();
     checkUnity();
   },
   /** A new mesh was built (garments / spacing changed): restart the simulation on it, or stop when there is none. */
   onMesh(m) {
     if (!m) { stop(); buttons(); return; }
-    if (S.ws && S.ws.readyState <= 1) open(S.running || S.wantStart && !S.ready);
+    if (S.restore) open(false);                 // a project was opened: its drape goes on this mesh if it is its garments'
+    else if (S.ws && S.ws.readyState <= 1) open(S.running || S.wantStart && !S.ready);
     else buttons();
+  },
+  /** Project opened: put its saved drape on the next simulation of its garments (null = none). */
+  restoreFrom(name) { S.restore = name || null; },
+  /** Save the drape (+ recording) into project `name`; false when there is no simulation (answer: tailor:simsaved). */
+  saveState(name) {
+    // not while a project's drape waits for its mesh: this simulation would overwrite it
+    if (!S.ready || R.active || S.restore) return false;
+    send({ cmd: 'save_state', project: name });
+    return true;
   },
 };

@@ -68,6 +68,7 @@ common = {"materials": mats, "piece_materials": pm, "retopo_spacing": 2.5, "body
 a = export("game_skinned", mesh="game", hide_body=True, clip=CLIP, in_place=True, **common)
 b = export("game_baked", mesh="game", hide_body=False, clip=CLIP, in_place=True, baked=True, **common)
 c = export("sim_static", mesh="sim", clip="", **{**common, "rig": False})
+d = export("game_rebuilt", mesh="game", hide_body=False, clip=CLIP, in_place=True, base=False, **common)   # no Character.blend
 
 # reference: LBS of the body at clip frame FR (Blender frame FR + 1) with all the weights (Blender uses every vertex
 # group; the Rust LBS keeps the 8 largest, a few mm to cm apart where many joints mix)
@@ -98,8 +99,9 @@ for o in bpy.data.objects:
         cnt = np.bincount(list(use.values()))
         out[o.name]["open_edges"] = int(cnt[1]) if len(cnt) > 1 else 0
         out[o.name]["nonmanifold_edges"] = int(cnt[3:].sum())
-body = bpy.data.objects.get("Body")
-if body is not None and body.modifiers:
+out["images"] = {i.name: {"packed": bool(i.packed_file), "size": list(i.size)} for i in bpy.data.images if i.source == "FILE"}
+body = bpy.data.objects.get("Body") or bpy.data.objects.get("Character_LOD0")
+if body is not None and body.modifiers and len(body.data.vertices) == len(ref):     # not cut under the clothes
     sc.frame_set(fr + 1)
     dg = bpy.context.evaluated_depsgraph_get()
     me = body.evaluated_get(dg).to_mesh()
@@ -121,7 +123,7 @@ print("CHECK", json.dumps(out))
 script = os.path.join(OUT, "check_blend.py")
 with open(script, "w") as f:
     f.write(CHECK)
-for p in (a, b, c):
+for p in (a, b, c, d):
     r = subprocess.run([blender["path"], "-b", p, "--python", script, "--", os.path.join(OUT, "ref_body.npy"), str(FR)],
                        capture_output=True, text=True, timeout=300)
     line = [l for l in r.stdout.splitlines() if l.startswith("CHECK")]

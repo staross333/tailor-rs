@@ -7,7 +7,7 @@ const SLOTS = [['top', 'Top'], ['bottom', 'Bottom'], ['feet', 'Feet']];
 const DEBOUNCE_MS = 50;
 
 const st = {
-  presets: [], schema: {}, job: null, figure: 'any',
+  presets: [], schema: {}, job: null,
   slots: Object.fromEntries(SLOTS.map(([k]) => [k, {
     preset: '', params: {}, defaults: {}, result: null, fit: null, tight: false, busy: false, pending: null, timer: 0, ui: null,
     edits: {},   // manual shape edits of the 2D view: {piece id: {moves, del, ins}} (crates/tailor-pattern/src/edits.rs)
@@ -34,7 +34,7 @@ async function api(path, body) {
 
 // ------------------------------------------------------------------------------------------------ UI
 function availablePresets(slot) {
-  return st.presets.filter((p) => p.slot === slot && (st.figure === 'any' || !p.body || p.body === st.figure));
+  return st.presets.filter((p) => p.slot === slot);
 }
 
 function fillSelect(slot) {
@@ -42,7 +42,7 @@ function fillSelect(slot) {
   const list = availablePresets(slot);
   if (s.preset && !list.some((p) => p.id === s.preset)) { s.preset = ''; s.result = null; s.fit = null; }
   sel.innerHTML = '<option value="">(none)</option>' + list.map((p) =>
-    `<option value="${p.id}">${p.label}${p.body && st.figure === 'any' ? ' (' + p.body + ')' : ''}</option>`).join('');
+    `<option value="${p.id}">${p.label}${p.body ? ' (' + p.body + ')' : ''}</option>`).join('');
   sel.value = s.preset;
   renderBody(slot);
 }
@@ -148,6 +148,7 @@ async function regen(slot, opts = {}) {
       if (res.fit) { s.params = { ...res.fit.params }; s.fit = res.fit; syncSliders(slot); }
       showStatus(slot);
       refreshView();
+      document.dispatchEvent(new CustomEvent('tailor:changed', { detail: { what: 'garments' } }));   // project autosave
       o = s.pending || {};
     } while (s.pending);
   } finally { s.busy = false; }
@@ -231,7 +232,7 @@ function meshRequest() {
     // the params on screen (already fitted when "Fit to body" was used), so 2D and 3D show the same garment
     if (s.preset && s.result) gs.push({ preset: s.preset, params: s.params, fit: false, slot, edits: editsOf(s) });
   }
-  return { job: st.job, garments: gs, spacing: mesh.spacing, style: mesh.style, layering: true, figure: st.figure === 'any' ? null : st.figure };
+  return { job: st.job, garments: gs, spacing: mesh.spacing, style: mesh.style, layering: true, figure: null };
 }
 
 function parseMesh(buf) {
@@ -376,7 +377,16 @@ export const Garments = {
     view.onEdit = onEdit;
     view.onUndo = undoEdit;
     view.onSelect = (key, id) => { editSel = key ? { slot: key.slice(0, key.indexOf(':')), id } : null; syncEditBar(); };
-    $('pat-edit').onchange = () => { $('pat-editbar').hidden = !$('pat-edit').checked; view.setEditing($('pat-edit').checked); };
+    // shape editing belongs to the Tailor tab: elsewhere the toggle is hidden and editing is off
+    let tailorTab = true;
+    const syncEditing = () => {
+      const on = tailorTab && $('pat-edit').checked;
+      $('pat-edit-lbl').hidden = !tailorTab;
+      $('pat-editbar').hidden = !on;
+      view.setEditing(on);
+    };
+    $('pat-edit').onchange = syncEditing;
+    document.addEventListener('tailor:tab', (e) => { tailorTab = e.detail.tab === 'tailor'; syncEditing(); });
     $('pat-undo').onclick = undoEdit;
     $('pat-reset-piece').onclick = () => {
       if (!editSel) return;
@@ -399,7 +409,6 @@ export const Garments = {
     try {
       st.presets = (await api('/api/presets')).presets;
     } catch (e) { $('pat-info').textContent = 'presets: ' + e; return; }
-    $('figure').onchange = () => { st.figure = $('figure').value; for (const [k] of SLOTS) fillSelect(k); refreshView(); };
     for (const [k] of SLOTS) fillSelect(k);
     await choose('top', 'shirt');
     await choose('bottom', 'skirt');
@@ -413,6 +422,36 @@ export const Garments = {
     runM2();
     runM3();
     scheduleMesh(400);
+  },
+  /** Project file (project.js): per slot {preset, params, tight, edits} or null. */
+  snapshot() {
+    const out = {};
+    for (const [k] of SLOTS) {
+      const s = st.slots[k];
+      out[k] = s.preset ? { preset: s.preset, params: { ...s.params }, tight: s.tight, edits: structuredClone(s.edits) } : null;
+    }
+    return out;
+  },
+  /** Put the garments of a project back (a snapshot()); unknown presets are left empty. */
+  async restore(saved) {
+    undo.length = 0;
+    editSel = null;
+    for (const [k] of SLOTS) {
+      const s = st.slots[k], g = saved && saved[k];
+      const id = g && st.presets.some((p) => p.id === g.preset) ? g.preset : '';
+      s.preset = id; s.result = null; s.fit = null; s.edits = {}; s.tight = false;
+      if (id) {
+        if (!st.schema[id]) st.schema[id] = await api('/api/schema/' + id);
+        s.defaults = { ...st.schema[id].defaults };
+        s.params = { ...s.defaults, ...(g.params || {}) };
+        s.tight = !!g.tight;
+        s.edits = g.edits || {};
+      }
+      s.ui.tight.checked = s.tight;
+      renderBody(k);
+    }
+    refreshView();
+    await Promise.all(SLOTS.map(([k]) => regen(k)));
   },
   /** Set by app.js: called with the parsed mesh (see parseMesh) or null. */
   onMesh: null,

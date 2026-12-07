@@ -30,8 +30,8 @@ to the tag's version, commit, `git tag vX.Y.Z`, `git push origin vX.Y.Z`.
 ## Open before a first public release
 
 - **somax-char runtime dependency.** The app reads characters from a somax-char checkout (`jobs/`), plus its BVH loader
-  (`scripts/anim_bvh.py`) and clips (`data/anims/*.bvh`). The zip does not work standalone: either bundle the loader +
-  clips (and take jobs from a user-chosen folder), or document somax-char as a requirement.
+  (`scripts/anim_bvh.py`) and clips (`data/anims/*.bvh`); its folder can now be set in the page (Tailor tab, path
+  under the body list). The zip still needs a somax-char checkout: either bundle the loader + clips, or document it as a requirement.
 - **License.** No `LICENSE` yet (the packaging script copies one if present). three.js (`web/vendor/three`) is MIT.
   Check the SOMA / SOMA-X body model terms before publishing `crates/tailor-body/data/soma_landmarks.json` and the
   fixtures derived from it.

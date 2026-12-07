@@ -10,6 +10,9 @@ __pycache__/
 # local dev output
 /debug/
 
+# projects saved by the app (Tailor tab > Projects)
+/jobs/
+
 # screenshots / scratch files dropped at the repo root
 /*.png
 /*.jpg

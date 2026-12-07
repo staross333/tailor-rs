@@ -1,6 +1,6 @@
 // Material tab: a material is a colour (for now). Pick one, click pieces in the 2D pattern view to fill them (shift-click =
 // the whole garment). Palettes: colour harmonies generated from a base colour, plus a few fixed sets. The fills show in 2D
-// and on the 3D cloth, are kept in localStorage, and go into the .blend (Export tab) as one material per colour.
+// and on the 3D cloth, are kept in localStorage and in the open project, and go into the .blend (Export tab) as one material per colour.
 const $ = (id) => document.getElementById(id);
 const STORE = 'toile-materials';
 
@@ -188,6 +188,18 @@ export const Materials = {
     // the pattern view exists once the garments module is up
     const pv = M.ctx.patternView();
     if (pv) { pv.onPick = pick; pv.setFills(fills()); }
+  },
+  /** Project file (project.js): the materials and the pieces they fill. */
+  snapshot() {
+    return { mats: M.mats, sel: M.sel, assign: M.assign, nextId: M.nextId, harmony: $('mt-harmony').value, base: $('mt-base').value };
+  },
+  restore(s) {
+    if (!s || !Array.isArray(s.mats)) return;
+    Object.assign(M, { mats: structuredClone(s.mats), sel: s.sel, assign: structuredClone(s.assign || {}), nextId: s.nextId || s.mats.length + 1 });
+    if (s.harmony && HARMONIES[s.harmony]) $('mt-harmony').value = s.harmony;
+    if (s.base) $('mt-base').value = s.base;
+    renderPreview();
+    changed();
   },
   /** sRGB colour [r, g, b] (0..1) of a piece, or null when it has no material. */
   colorOf(key, pieceNo) {

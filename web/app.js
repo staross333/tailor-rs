@@ -7,6 +7,7 @@ import { Sim } from '/sim.js';
 import { Retopo } from '/retopo.js';
 import { Materials } from '/materials.js';
 import { Export } from '/export.js';
+import { Project } from '/project.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -133,41 +134,79 @@ for (const b of document.querySelectorAll('#tabs button')) {
 }
 
 // ---------- info / jobs / clips ----------
+function fillJobs(jobs) {
+  const sel = $('jobs'), keep = sel.value;
+  sel.innerHTML = '';
+  for (const j of jobs) {
+    const o = document.createElement('option');
+    o.value = j.id;
+    o.textContent = j.scan_name ? `${j.id}  (${j.scan_name})` : j.id;
+    o.dataset.scan = j.scan_name || '';
+    sel.appendChild(o);
+  }
+  if (jobs.some((j) => j.id === keep)) sel.value = keep;
+  $('loadbody').disabled = jobs.length === 0;
+  $('bodyinfo').textContent = jobs.length ? '' : 'no bodies found: set the somax-char path below';
+}
+
+// where the bodies come from (somax-char checkout): paste a path, Set saves it on the server
+function showSomax(sx) {
+  $('somax-input').value = sx.path;
+  $('somax-path').textContent = sx.ok ? `bodies: ${sx.jobs_dir}` : `no jobs folder at ${sx.jobs_dir}`;
+  $('somax-path').title = `somax-char: ${sx.path} (${sx.source})`;
+}
+async function setSomax() {
+  const btn = $('somax-ok');
+  btn.disabled = true;
+  $('somax-path').textContent = 'checking...';
+  try {
+    const r = await fetch('/api/somax', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: $('somax-input').value }) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || r.status);
+    showSomax(d);
+    fillJobs(d.jobs);
+    loadClips();
+  } catch (e) {
+    $('somax-path').textContent = 'error: ' + e.message;
+  } finally { btn.disabled = false; }
+}
+$('somax-ok').onclick = setSomax;
+$('somax-input').onkeydown = (e) => { if (e.key === 'Enter') setSomax(); };
+
+async function loadClips() {
+  try {
+    const c = await (await fetch('/api/clips')).json();
+    const keep = $('clip').value;
+    $('clip').innerHTML = '<option value="">(rest pose)</option>';
+    for (const n of c.clips) {
+      const o = document.createElement('option');
+      o.value = n; o.textContent = n;
+      $('clip').appendChild(o);
+    }
+    if (c.clips.includes(keep)) $('clip').value = keep;
+  } catch (e) { $('animinfo').textContent = 'clips: ' + e; }
+}
+
 async function loadInfo() {
   try {
     const r = await fetch('/api/info');
     const info = await r.json();
     check('server', true, `server up (python ${info.python})`);
     check('rs', !!info.tailor_rs, `tailor_rs imported (v${info.tailor_rs})`);
-    const sel = $('jobs');
-    sel.innerHTML = '';
-    for (const j of info.jobs) {
-      const o = document.createElement('option');
-      o.value = j.id;
-      o.textContent = j.scan_name ? `${j.id}  (${j.scan_name})` : j.id;
-      sel.appendChild(o);
-    }
-    $('loadbody').disabled = info.jobs.length === 0;
-    if (!info.jobs.length) $('bodyinfo').textContent = 'no jobs found';
+    fillJobs(info.jobs);
+    if (info.somax) showSomax(info.somax);
   } catch (e) {
     check('server', false, 'server up: ' + e);
     $('bodyinfo').textContent = 'server not reachable (reload the page once it is up)';
     check('rs', false);
   }
-  try {
-    const c = await (await fetch('/api/clips')).json();
-    for (const n of c.clips) {
-      const o = document.createElement('option');
-      o.value = n; o.textContent = n;
-      $('clip').appendChild(o);
-    }
-  } catch (e) { $('animinfo').textContent = 'clips: ' + e; }
+  await loadClips();
 }
 
 // ---------- body ----------
 async function loadBody() {
   const id = $('jobs').value;
-  if (!id) return;
+  if (!id) return false;
   $('loadbody').disabled = true;
   $('bodyinfo').textContent = 'loading...';
   const t0 = performance.now();
@@ -209,9 +248,11 @@ async function loadBody() {
     Garments.setJob(id);
     refreshMeas();
     refreshSdf();
+    return true;
   } catch (e) {
     $('bodyinfo').textContent = 'error: ' + e;
     check('body', false, 'body load failed');
+    return false;
   } finally {
     $('loadbody').disabled = false;
   }
@@ -791,10 +832,11 @@ Sim.init({ view: GarmentView, request: () => Garments.request() });
 document.addEventListener('tailor:restpose', () => { A.playing = false; $('play').textContent = 'Play'; restoreRest(); });
 Retopo.init({
   THREE, scene, request: () => Garments.request(), patternView: () => Garments.patternView(),
-  cloth: () => ({ mesh: garmentMesh, wire: garmentWire, group: garmentGroup }),
+  cloth: () => ({ mesh: garmentMesh, wire: garmentWire, seams: garmentSeams, group: garmentGroup }),
   // normals follow the shown cloth: the retopo mesh sits 4 mm outside it
   positions: () => (garmentMesh ? garmentMesh.geometry.attributes.position.array : null),
   bodyMesh: () => S.bodyMesh,                       // the skin's hide mask removes its triangles under the clothes
+  pieceColors: () => (garmentData ? pieceColorTable(garmentData) : []),   // Material / Export views colour the game mesh
 });
 // debug bridge (python/toile/debug.py): what the server-side dev tools can reach as `T` in /api/debug/eval
 Debug.init({
@@ -803,11 +845,16 @@ Debug.init({
   get garmentMesh() { return garmentMesh; }, get garmentData() { return garmentData; },
 });
 
-loadInfo();
-Garments.init();
+const infoReady = loadInfo();
+const garmentsReady = Garments.init();
 Materials.init({ patternView: () => Garments.patternView() });
 Export.init({
   request: () => Garments.request(),
   materials: () => Materials.forExport(garmentData),
   skinned: () => !!Retopo.state.skin,
+  project: () => Project.current(),
+});
+Project.init({
+  ready: Promise.all([infoReady, garmentsReady]),
+  job: () => S.job, loadBody, Garments, Materials, Sim, Export,
 });

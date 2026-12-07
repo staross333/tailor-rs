@@ -181,7 +181,17 @@ function updateWeights() {
 function recolor() {
   if (!R.mesh || !R.patchCol) return;
   const ca = R.mesh.geometry.attributes.color;
-  if ($('rt-wcol').checked && R.w && skinOk()) {
+  if (assetView()) {
+    // Material / Export tabs: the piece colours of the cloth (its material, else the piece colour), per game vertex piece
+    const cols = R.ctx.pieceColors(), tris = R.data.tris, pid = R.data.pid, c = ca.array;
+    for (let t = 0; t < tris.length / 3; t++) {
+      const k = cols[pid[tris[3 * t]]];
+      for (let j = 0; j < 3; j++) {
+        const o = 9 * t + 3 * j;
+        if (k) { c[o] = k.r; c[o + 1] = k.g; c[o + 2] = k.b; } else { c[o] = c[o + 1] = c[o + 2] = 0.5; }
+      }
+    }
+  } else if ($('rt-wcol').checked && R.w && skinOk()) {
     const tris = R.data.tris, c = ca.array;
     for (let k = 0; k < tris.length; k++) {
       const w = R.w[tris[k]];
@@ -208,9 +218,12 @@ function parse(buf) {
   return { hdr, uv, tris, quads, wire, patch, pid, locIdx, locBary, gid };
 }
 
-// the retopo overlays (3D view + flat layout) only apply while the Retopo tab is open: elsewhere the cloth is the sim mesh
-function mode() { return R.active ? $('rt-view').value : 'off'; }
+// the retopo overlays (3D view + flat layout) apply while the Retopo tab is open; the Material and Export tabs show the
+// game mesh in material colours when it is what gets exported (Export tab: game mesh); elsewhere the cloth is the sim mesh
 function quadTopology() { return $('rt-topo').value === 'quad'; }
+function assetView() { return (R.tab === 'material' || R.tab === 'export') && $('ex-mesh').value === 'game'; }
+function mode() { return R.active ? $('rt-view').value : assetView() ? ($('g3d-wire').checked ? 'both' : 'patches') : 'off'; }
+function wantQuad() { return R.active ? quadTopology() : assetView(); }
 
 function clearObjects() {
   if (R.group) {
@@ -306,7 +319,7 @@ function poseSoon(pos) {
 
 /** Visibility of the cloth / retopo objects for the selected 3D view. */
 function applyView() {
-  const m = mode(), quad = quadTopology(), c = R.ctx ? R.ctx.cloth() : null;
+  const m = mode(), quad = wantQuad(), c = R.ctx ? R.ctx.cloth() : null;
   const have = quad && R.data && R.group;
   const live = R.live && have;
   if (R.group) R.group.visible = !!have && (m !== 'off' || live);
@@ -321,13 +334,22 @@ function applyView() {
       else if (!quad && m !== 'off') c.wire.visible = m === 'wire' || m === 'both';
       else if (m === 'off' || quad) c.wire.visible = $('g3d-wire').checked && !(have && (m === 'patches' || m === 'both'));
     }
+    // the seam guides belong to the simulation, not to the exported mesh
+    if (c.seams) c.seams.visible = $('g3d-seams').checked && !(have && assetView());
   }
   if (have && (R.mesh.visible || R.wire.visible)) {
     if (live) { if (!R.raf) R.raf = requestAnimationFrame(flush); }
     else { const p = R.ctx.positions(); if (p) poseSoon(p); }
   }
   // the skinned game mesh is the asset: show the body as it would be exported with it (cut under the clothes)
-  applyBodyMask(!!(R.active && have && R.mesh.visible && skinOk() && $('rt-hidebody').checked));
+  const hide = R.active ? $('rt-hidebody').checked : assetView() && $('ex-body').checked && $('ex-hide').checked;
+  applyBodyMask(!!(hide && have && R.mesh.visible && skinOk()));
+}
+
+/** The 3D view changed what it shows (tab, export mesh): build the game mesh when it is missing or stale, recolour. */
+function refresh() {
+  if (wantQuad() && (R.stale || !R.data)) schedule(0);
+  recolor(); applyView(); applyFlat();
 }
 
 // the clips of the Animate tab (its clip is the body shown)
@@ -449,19 +471,22 @@ export const Retopo = {
       gameButtons();
     });
     document.addEventListener('tailor:tab', (e) => {
-      R.active = e.detail.tab === 'retopo';
+      R.tab = e.detail.tab;
+      R.active = R.tab === 'retopo';
       if (!R.active) stopGame();                        // the game cloth is a Retopo tab view
       if (R.active) syncClips();
-      if (R.active && quadTopology() && (R.stale || !R.data)) schedule(0);
-      applyView(); applyFlat(); gameButtons();
+      refresh(); gameButtons();
     });
+    // the Material / Export views: the exported mesh, its colours, the body cut under the clothes
+    for (const id of ['ex-mesh', 'ex-body', 'ex-hide', 'g3d-wire']) $(id).addEventListener('change', refresh);
+    document.addEventListener('tailor:materials', () => { if (assetView()) recolor(); });
   },
   /** A new arranged garment mesh was built (or null): rebuild the retopo for it. */
   onMesh(m) {
     stopGame();
     if (!m) { R.live = R.starting = false; R.data = null; clearObjects(); R.ctx.patternView()?.setRetopo({}); summary(); return; }
     R.stale = true;                                   // rebuilt when the Retopo tab is (or gets) open
-    if (R.active && quadTopology()) schedule(250);
+    if (wantQuad()) schedule(250);
     else applyView();
     setTimeout(applyView, 0);
   },

@@ -18,7 +18,8 @@ Routes
                                                     -> meshed + arranged garments (binary, see `garments`)
     GET /api/m3check?job=                           M3 numbers: counts vs the Unity fixtures, mesh quality, arranged shirt + skirt
     WS  /ws/wave                                    M0 stream test
-    GET/POST /api/blender                           Blender used for the export (found / saved path), default folder
+    POST /api/somax                                 {path}: where the bodies come from (somax-char or its jobs folder)
+    GET/POST /api/blender                          Blender used for the export (found / saved path), default folder
     POST /api/export/reveal, /api/export/open       show an exported .blend in the file browser / open it in Blender
     (the export itself is the `export` command of /ws/sim: toile.export + blender_export.py)
 
@@ -59,6 +60,7 @@ from pydantic import BaseModel
 import tailor_rs
 
 from . import debug as debug_mod
+from . import projects
 from . import soma_io
 
 WEB_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "web"))
@@ -153,7 +155,52 @@ def info():
         "tailor_rs": tailor_rs.version(),
         "python": platform.python_version(),
         "jobs": soma_io.list_jobs(),
+        "somax": soma_io.somax_info(),
     }
+
+
+# ------------------------------------------------------------------------------------------------ somax-char folder
+class SomaxPath(BaseModel):
+    path: str
+
+
+@app.post("/api/somax")
+def somax_set(req: SomaxPath):
+    """Where the bodies come from (somax-char checkout or its jobs folder; "" = default). Drops every cached body."""
+    try:
+        info_ = soma_io.set_somax(req.path)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    with _sdf_lock, _lock, _build_lock:            # get_sdf takes _sdf_lock, then _lock
+        _entries.clear()
+        _clips.clear()
+        _sdfs.clear()
+        _build_cache.clear()
+    return {**info_, "jobs": soma_io.list_jobs()}
+
+
+# ------------------------------------------------------------------------------------------------ projects
+@app.get("/api/projects")
+def projects_list():
+    return {"root": projects.projects_root(), "projects": projects.list_projects()}
+
+
+@app.get("/api/projects/{name}")
+def project_get(name: str):
+    try:
+        return {**projects.load(name), "dir": projects.project_dir(name)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except (OSError, json.JSONDecodeError) as e:
+        raise HTTPException(404, f"project {name}: {e}")
+
+
+@app.post("/api/projects/{name}")
+def project_save(name: str, data: dict):
+    try:
+        return projects.save(name, data)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.get("/api/body/{job_id}")
@@ -896,11 +943,17 @@ class SimWorker(threading.Thread):
                 self.sim, meta = make_simulation(req, c.get("params"))
                 self.job, self.rec, self.req = req.job, None, req
                 self.max_fps = float(c.get("max_fps", 60.0))
+                restored = self._restore(c["restore"], req) if c.get("restore") else None
+                after = restored.pop("msgs", []) if restored else []
                 self.msgs.append({"type": "ready", "particles": self.sim.n_particles, "params": json.loads(self.sim.params_json()),
-                                  "setup_ms": (time.perf_counter() - t0) * 1000, "floor_y": meta["floor_y"]})
+                                  "setup_ms": (time.perf_counter() - t0) * 1000, "floor_y": meta["floor_y"],
+                                  "restored": restored})
+                self.msgs.extend(after)
                 self._publish()
                 self._stats()
-                self.running = bool(c.get("start", False))
+                self.running = bool(c.get("start", False)) and not (restored and restored.get("ok"))
+            elif cmd == "save_state":
+                self._save_state(c["project"])
             elif self.sim is None:
                 self.msgs.append({"type": "error", "message": "no simulation: send init first"})
             elif cmd == "start":
@@ -967,6 +1020,63 @@ class SimWorker(threading.Thread):
             self.running = False
             detail = getattr(e, "detail", None) or str(e)
             self.msgs.append({"type": "error", "message": f"{cmd}: {detail}"})
+
+    # ---- projects (projects.py): the cloth and its recording saved with the project, restored on init
+    def _save_state(self, name: str):
+        try:
+            if self.sim is None:
+                raise ValueError("no simulation")
+            r = self.rec
+            if r is not None and not r["done"]:
+                raise ValueError("a recording is running")
+            d = projects.project_dir(name)
+            x = r["x0"] if r is not None else np.asarray(self.sim.positions(), np.float32)  # the drape on the rest pose
+            projects.save_sim(name, x, {"phase": r["start_phase"] if r is not None else self.sim.phase,
+                                        "frame": int(self.sim.frame), "particles": int(self.sim.n_particles),
+                                        "req_key": _req_key(self.req)})
+            wrote_rec = False
+            if r is None or not r["frames"]:
+                projects.save_rec(name, None)
+            elif r.get("saved_to") != d:              # a recording is written once per project folder
+                projects.save_rec(name, r)
+                r["saved_to"] = d
+                wrote_rec = True
+            self.msgs.append({"type": "saved", "project": name, "particles": int(self.sim.n_particles),
+                              "rec_frames": len(r["frames"]) if r is not None else 0, "wrote_rec": wrote_rec})
+        except Exception as e:
+            self.msgs.append({"type": "saved", "project": name, "error": str(e)})
+
+    def _restore(self, name: str, req: GarmentsReq) -> dict:
+        """Put the saved cloth (and recording) of project `name` on the new simulation when it belongs to the same garments."""
+        try:
+            s = projects.load_sim(name)
+        except (OSError, ValueError, KeyError) as e:
+            return {"ok": False, "reason": str(e)}
+        if s is None:
+            return {"ok": False, "reason": "nothing saved"}
+        x, info = s
+        if info.get("req_key") != _req_key(req) or len(x) != self.sim.n_particles:
+            return {"ok": False, "reason": "saved for other garments / mesh"}
+        self.sim.set_positions(x)
+        if info.get("phase") == "live":
+            self.sim.go_live()
+        out = {"ok": True, "phase": self.sim.phase, "rec_frames": 0, "msgs": []}
+        try:
+            r = projects.load_rec(name)
+        except (OSError, ValueError, KeyError) as e:
+            r, out["rec_error"] = None, str(e)
+        if r is not None and r["frames"] and len(r["x0"]) == len(x):
+            r["saved_to"] = projects.project_dir(name)
+            self.rec = r
+            out["rec_frames"] = len(r["frames"])
+            out["msgs"].append({"type": "rec", "state": "restored", "clip": r["clip"], "in_place": r["in_place"],
+                                "frames": len(r["frames"])})
+            dev = r.get("dev")
+            if dev is not None:
+                out["msgs"].append({"type": "deviation", "dev_cm": np.round(dev * 100, 2).tolist(),
+                                    "under_1cm": float((dev < 0.01).mean()), "under_2cm": float((dev < 0.02).mean()),
+                                    "p50_cm": float(np.percentile(dev, 50) * 100), "max_cm": float(dev.max() * 100)})
+        return out
 
     # ---- M5: recording the drape over an animation clip
     TRANS_KEYS = 30         # 1 s transition from the rest A-pose (where the cloth was draped) into the first clip frame

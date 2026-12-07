@@ -1,4 +1,8 @@
-"""Run by Blender (not by the server):  blender -b --factory-startup --python blender_export.py -- <data.npz> <out.blend>
+"""Run by Blender (not by the server):  blender -b --factory-startup [Character.blend] --python blender_export.py -- <data.npz> <out.blend>
+
+With a base file (somax-char's jobs/<id>/export/Character.blend, opened first) its textured LOD0, eyes, hair, skeleton and
+clip actions are kept (LOD1/2 dropped unless asked), the garments are skinned to its skeleton and the textures packed.
+Without one, the body and rig are rebuilt from the package as below.
 
 Builds the dressed character from the arrays gathered by `toile.export.gather` and saves it:
 - one mesh object per garment (quads or triangles), seams welded (one vertex per seam pair, UVs split along the
@@ -190,6 +194,42 @@ def bake_shape_keys(ob, frames):
     set_keys(fcurve(key, "eval_time"), 10.0 * (np.arange(len(frames)) + 1))
 
 
+def use_base(meta, hide, names):
+    """somax-char's Character.blend is the open file: keep its LOD0 (cut under the clothes when asked), eyes, hair,
+    textures and skeleton; drop LOD1/LOD2 unless kept, and every character mesh when the body is off. Returns the
+    skeleton object. LOD0 = the package's mid mesh, same vertex order, so `hide` indexes its vertices."""
+    import bmesh
+    rig = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
+    if rig is None:
+        raise RuntimeError("the base .blend has no armature")
+    if names:
+        missing = [n for n in names if n not in rig.data.bones]
+        if missing:
+            raise RuntimeError(f"base skeleton lacks joints {missing[:5]}")
+    lods = {o.name.rsplit("_", 1)[-1]: o for o in bpy.data.objects if o.type == "MESH" and "_LOD" in o.name}
+    lod0 = lods.get("LOD0")
+    for key, ob in list(lods.items()):
+        if key != "LOD0" and (not meta.get("keep_lods") or not meta.get("body", True)):
+            bpy.data.objects.remove(ob, do_unlink=True)
+    if not meta.get("body", True):
+        for ob in [o for o in bpy.data.objects if o.type == "MESH" and o.parent == rig]:
+            bpy.data.objects.remove(ob, do_unlink=True)
+        return rig
+    if lod0 is not None and hide is not None and len(hide) == len(lod0.data.vertices):
+        bm = bmesh.new()
+        bm.from_mesh(lod0.data)
+        bm.verts.ensure_lookup_table()
+        hidden = hide.astype(bool)
+        dead = [f for f in bm.faces if all(hidden[v.index] for v in f.verts)]
+        bmesh.ops.delete(bm, geom=dead, context="FACES")
+        bm.to_mesh(lod0.data)
+        bm.free()
+        lod0.data.update()
+    elif hide is not None:
+        print("TOILE_WARN LOD0 does not match the package mesh: body kept whole")
+    return rig
+
+
 def main():
     argv = sys.argv[sys.argv.index("--") + 1:]
     src, out = argv[0], argv[1]
@@ -197,16 +237,24 @@ def main():
     meta = json.loads(str(d["meta"]))
     get = lambda k: d[k] if k in d.files else None
 
-    for ob in list(bpy.data.objects):                    # factory scene: cube, light, camera
-        if ob.type == "MESH":
-            bpy.data.objects.remove(ob, do_unlink=True)
+    base = bool(meta.get("base_blend"))
+    if not base:
+        for ob in list(bpy.data.objects):                # factory scene: cube, light, camera
+            if ob.type == "MESH":
+                bpy.data.objects.remove(ob, do_unlink=True)
     scene = bpy.context.scene
     coll = bpy.data.collections.new("Toile")
     scene.collection.children.link(coll)
 
     names = meta.get("joints")
     rig = rest = None
-    if names:
+    if base:
+        rig = use_base(meta, get("b_hide"), names)
+        if names:
+            rest = np.array([np.array(rig.data.bones[n].matrix_local) for n in names])
+        else:
+            rig = None                                   # no rig asked: the garments stay unparented
+    elif names:
         parents = get("j_parents")
         rig, rest = build_armature(names, parents, get("j_bind"), coll)
 
@@ -217,8 +265,8 @@ def main():
         mod = ob.modifiers.new("Armature", "ARMATURE")
         mod.object = rig
 
-    # ---- body
-    if get("b_pos") is not None:
+    # ---- body (rebuilt from the package when there is no base file)
+    if not base and get("b_pos") is not None:
         tris = get("b_tris")
         hide = get("b_hide")
         if hide is not None and len(hide) == len(get("b_pos")):
@@ -269,6 +317,11 @@ def main():
         scene.frame_start, scene.frame_end = 1, len(skin)
         scene.frame_set(1)
 
+    if base:
+        try:                                             # textures inside the .blend: no link back to the job folder
+            bpy.ops.file.pack_all()
+        except RuntimeError as e:
+            print("TOILE_WARN textures not packed:", e)
     bpy.ops.wm.save_as_mainfile(filepath=out)
     print("TOILE_EXPORT_OK", out)
 

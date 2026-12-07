@@ -99,15 +99,32 @@ If maturin complains that both `VIRTUAL_ENV` and `CONDA_PREFIX` are set, clear `
 ## Run
 
 `run_app.bat` (activates `.venv`, sets `PYTHONPATH=python`, runs `python -m toile`, opens
-http://127.0.0.1:8770/). somax-char is expected next to this repo (`../somax-char`; override with env `SOMAX_CHAR`):
-jobs are read from its `jobs` folder (override with env `SOMA_JOBS`), animation clips from `data/anims`.
+http://127.0.0.1:8770/). Bodies come from a somax-char checkout: the path pasted under the body list (**Set**)
+(Tailor tab; saved in `%APPDATA%\Toile\config.json`), else env `SOMAX_CHAR`, else `../somax-char` next to this repo. Jobs
+are read from its `jobs` folder (env `SOMA_JOBS` when no path was set in the page), animation clips from `data/anims`.
+
+## Projects
+
+The Tailor tab's **Projects** section keeps everything set up for one dressed body in `jobs\<name>\` of the app folder
+(`tailor-rs\jobs`, git-ignored; `"projects"` in config.json moves it)
+(`python/toile/projects.py`): `project.json` (the body's job id, garments with their sizes and shape edits, materials, the
+mesh / simulation / animation / retopo / export settings), `sim.npz` (the drape: particle positions, phase, and the
+garment request it belongs to) and `rec.npz` (the recording over a clip). **Save** writes the project under the typed name
+(default: the body's job id); once a project is open (Save or Open) every change is saved by itself (the drape when the
+simulation is paused, a recording when it ends). **Open** loads the body, puts the settings and garments back and, when the
+mesh is the saved one, the drape and its recording (Simulate continues from there). The export goes to
+`<project>\<name>.blend` unless another path is typed.
 
 ## Material and Export tabs
 
 **Material**: a material is a colour for now. Pick one, then click pieces in the pattern view to fill them (click again
 to clear, shift-click for the whole garment). Palettes come from colour harmonies of a base colour (complementary,
 analogous, triadic, split complementary, tetradic, monochromatic) or fixed sets. The fills show in 2D and on the 3D
-cloth and are kept in the browser (localStorage).
+cloth and are kept in the browser (localStorage) and in the open project.
+
+The 3D view of both tabs shows what gets exported: with the game mesh selected in the Export tab, it is the retopo
+quad mesh (Retopo tab size) in the material colours, with the body cut under the clothes once it is skinned. With the
+simulation mesh selected, it is the simulation cloth.
 
 **Export**: writes a `.blend` through Blender run headless (`python/toile/export.py` gathers the data on the simulation
 worker, `python/toile/blender_export.py` builds the scene inside Blender). Blender is looked up in the saved path,
@@ -117,6 +134,9 @@ garment (game quads or simulation triangles, drape on the A-pose, pattern UVs wi
 material per colour), the body (optionally cut under the clothes when the game mesh is skinned), an armature from the bind
 matrices with the skin weights (Retopo skin for the game mesh when available, else the body weights under the cloth), and
 an animation clip as an action; the cloth either follows the rig or plays the recorded simulation (absolute shape keys).
+When the job has somax-char's own export (`jobs/<id>/export/Character.blend`), that file is the base (option on by
+default): its textured LOD0 (the package's `mid` mesh, same vertex order), eyes, hair, skeleton and clip actions are kept,
+LOD1/LOD2 dropped unless asked, the garments skinned to its skeleton and the textures packed into the new file.
 Needs a drape (Tailor tab, Simulate). Check: `python tests/export_blend.py [job] [clip]` (posed body in Blender = LBS to
 < 0.01 mm, baked frames exact).
 
@@ -156,7 +176,11 @@ Needs a drape (Tailor tab, Simulate). Check: `python tests/export_blend.py [job]
 
 ## API
 
-- `GET /api/info` - versions + jobs
+- `GET /api/info` - versions + jobs + `somax {path, jobs_dir, source, ok}`
+- `POST /api/somax` `{path}` - set the somax-char folder (its checkout or its `jobs` folder; `""` = default), drops the
+  cached bodies; returns the new `somax` info + `jobs`
+- `GET /api/projects` - `{root, projects: [{name, job, scan_name, garments, modified, sim, rec}]}` (newest first)
+- `GET /api/projects/{name}` - the project.json (+ `dir`); `POST /api/projects/{name}` (JSON body) - save it
 - `GET /api/body/{job_id}?lod=mid` - binary: `u32 header_len`, JSON header `{vcount,tcount}`, `f32 pos[V*3]`,
   `f32 normals[V*3]`, `u32 indices[T*3]` (little-endian)
 - `WS /ws/wave` - first a JSON text message `{vertex_count, indices}`, then binary `f32[V*3]` positions at ~30 fps
@@ -189,8 +213,11 @@ Needs a drape (Tailor tab, Simulate). Check: `python tests/export_blend.py [job]
 - `GET /api/m3check?job=` - per preset at 1.2 cm / Grid: counts + mesh quality + comparison with `tests/fixtures/garments`;
   with a job also the fitted shirt + skirt arranged on that body (penetration, seam gap, initial strain, timing)
 - `WS /ws/sim` - simulation (one background thread per connection; all Rust calls on that thread). Client -> server JSON:
-  `{cmd:"init", job, garments:[{preset, params?, fit?}], spacing, style, layering, figure, params?, start?, max_fps?}` (builds /
-  reuses the cached arranged garments of `POST /api/garments`, creates the simulation, restarts it on every new `init`),
+  `{cmd:"init", job, garments:[{preset, params?, fit?}], spacing, style, layering, figure, params?, start?, max_fps?, restore?}` (builds /
+  reuses the cached arranged garments of `POST /api/garments`, creates the simulation, restarts it on every new `init`;
+  `restore` = a project name: its saved drape + recording go on the new simulation when it was saved for the same request,
+  `ready.restored = {ok, reason?, phase, rec_frames}`), `{cmd:"save_state", project}` (drape + recording into the project,
+  answer `{type:"saved"}`),
   `{cmd:"start"|"pause"|"reset"}`, `{cmd:"step", n}`, `{cmd:"params", params:{substeps, bend_scale, friction_scale, gravity_scale,
   slow_motion, self_collision, max_fps, ...any SimParams field}}`. Server -> client: binary `u32 frame, u32 n, f32 pos[n*3],
   f32 strain[n]` at ~30 fps (the sim steps at `max_fps` = 60 by default and skips ahead when slower), and JSON `ready`, `stats`
@@ -223,8 +250,8 @@ of the inside region around the body axis, arm cells clamped), torso table rows 
 thigh / knee / ankle centroids + equal-area radii, shoulder joint at chest half width, arm direction from the farthest vertex
 (Unity looked beyond 0.5 m only). Not done as in Unity: no rescaling to 1.70 / 1.80 m (native metres, `s = 1`), no rotation to face
 -Z (the mirror does it). The torso centre is the median x / mid depth of the waist band (0.58-0.64 of the height). `figure` (female |
-male) only seeds the arm lengths / deltoid radius as in `new MannequinBody(kind)`; the web page passes the Figure dropdown (any =
-male if a male-only preset is used). `BodyShape::dress_form(figure)` is the exact Unity dress form (used by the tests).
+male) only seeds the arm lengths / deltoid radius as in `new MannequinBody(kind)`; the web page leaves it to the server
+(male if a male-only preset is used, else female). `BodyShape::dress_form(figure)` is the exact Unity dress form (used by the tests).
 
 **Unity fixtures** `tests/fixtures/garments/<preset>.json` (default parameters, dress-form frame, 1.2 cm, Grid, studio fabrics):
 counts, FNV hashes of the triangle / seam / hinge index lists, piece sizes, angle stats, the flat uv list; `<preset>_pos.json`
@@ -320,7 +347,7 @@ numbers (no SDF slice flood fill), not an identical port.
 ## M2 (Patterns): what to check in the page
 
 The page has three columns: 3D view, 2D pattern view, narrow control panel. **1 Tailor > Garments**: Top / Bottom /
-Feet dropdowns (Figure: any / female / male filters male-only presets), sliders generated from the schema (live
+Feet dropdowns (male-only / female-only presets are marked), sliders generated from the schema (live
 re-generate while dragging), "more parameters" for the non-UI parameters, **Fit to body** (needs a loaded body;
 sizes the garment with PatternFit, "tight" = knit T-shirt) and **Reset**. The 2D view: wheel zoom, drag to pan, double
 click or "Fit view"; pieces (light tint per garment, garments in separate rows), edges in alternating shades with

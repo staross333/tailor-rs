@@ -20,36 +20,15 @@ import time
 
 import numpy as np
 
+from .config import load_config, save_config, toile_dir
+
 SCRIPT = os.path.join(os.path.dirname(__file__), "blender_export.py")
 SKIN_RGB = (0.851, 0.663, 0.553)          # the body colour of the 3D view
 DEFAULT_RGB = (0.62, 0.62, 0.60)          # pieces without a material
 GAME_LIFT = 0.004                         # m: the unskinned game mesh sits this far out along its normals (as in the view)
 
 
-# ------------------------------------------------------------------------------------------------ config + Blender lookup
-def _config_path() -> str:
-    if sys.platform == "win32":
-        base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-    return os.path.join(base, "Toile", "config.json")
-
-
-def load_config() -> dict:
-    try:
-        with open(_config_path(), "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
-
-
-def save_config(cfg: dict) -> None:
-    p = _config_path()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
-
-
+# ------------------------------------------------------------------------------------------------ Blender lookup
 _versions: dict = {}                      # (path, mtime) -> version: running Blender takes a second or two
 
 
@@ -154,8 +133,7 @@ def set_blender(path: str) -> dict:
 
 
 def default_dir() -> str:
-    docs = os.path.join(os.path.expanduser("~"), "Documents")
-    return os.path.join(docs if os.path.isdir(docs) else os.path.expanduser("~"), "Toile")
+    return toile_dir()
 
 
 # ------------------------------------------------------------------------------------------------ data
@@ -299,15 +277,28 @@ def gather(w, opts: dict, nearest_vertex, get_entry, get_clip, build_cached) -> 
     meta.update({"mesh": mesh_kind, "corners": corners, "materials": mats})
 
     # ---- body + rig
+    # base = somax-char's Character.blend: its LOD0 (= the package mesh, same vertex order), textures, eyes, hair and
+    # skeleton (= the package joints and bind) are kept; Blender opens it and adds the garments
+    base = None
+    if opts.get("base", True):
+        from . import soma_io
+        base = soma_io.character_blend(w.job)
+        if base is None:
+            meta["warnings"].append("no export/Character.blend in the job: body rebuilt without textures, eyes or hair")
+    if base is not None:
+        meta["base_blend"] = base
+        meta["keep_lods"] = bool(opts.get("keep_lods", False))
     if opts.get("body", True):
-        arrays["b_pos"] = pkg["verts"].astype(np.float32)
-        arrays["b_tris"] = pkg["tris"].astype(np.int32)
+        if base is None:
+            arrays["b_pos"] = pkg["verts"].astype(np.float32)
+            arrays["b_tris"] = pkg["tris"].astype(np.int32)
+            if rig:
+                arrays["b_w"] = pkg["weights"].astype(np.float32)
         if opts.get("hide_body") and mesh_kind == "game" and meta.get("skinned_in_retopo") and len(sk["sk"].get("hide", [])):
             arrays["b_hide"] = np.asarray(sk["sk"]["hide"], np.uint8)
         elif opts.get("hide_body"):
             meta["warnings"].append("body kept whole: hiding it under the clothes needs the game mesh skinned (Retopo tab)")
-        if rig:
-            arrays["b_w"] = pkg["weights"].astype(np.float32)
+    meta["body"] = bool(opts.get("body", True))
     if rig:
         par = np.asarray(pkg["parents"], np.int32).copy()
         par[(par < 0) | (par == np.arange(len(par)))] = -1          # the package's root is its own parent
@@ -356,8 +347,10 @@ def write_blend(blender: str, arrays: dict, meta: dict, out_path: str, timeout: 
     try:
         np.savez(npz, meta=np.array(json.dumps(meta)), **arrays)
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        p = subprocess.run([blender, "-b", "--factory-startup", "-noaudio", "--python-exit-code", "1", "--python", SCRIPT,
-                            "--", npz, out_path], capture_output=True, text=True, timeout=timeout, creationflags=flags)
+        base = [meta["base_blend"]] if meta.get("base_blend") else []      # opened first: the script adds to it
+        p = subprocess.run([blender, "-b", "--factory-startup", "-noaudio", *base, "--python-exit-code", "1",
+                            "--python", SCRIPT, "--", npz, out_path],
+                           capture_output=True, text=True, timeout=timeout, creationflags=flags)
         log = (p.stdout or "") + (p.stderr or "")
         if p.returncode != 0 or not os.path.isfile(out_path):
             tail = "\n".join(log.strip().splitlines()[-12:])

@@ -59,7 +59,7 @@ window.addEventListener('error', (e) => {
     <label><input type="checkbox" id="pat-seams" checked> seams</label>
     <label><input type="checkbox" id="pat-grid" checked> grid</label>
     <label><input type="checkbox" id="pat-mesh"> mesh</label>
-    <label title="Drag a point or an edge (Shift: straight). Double-click an edge: add a curve point. Double-click / right-click a curve point, or select it + Delete: remove it. Ctrl+Z: undo."><input type="checkbox" id="pat-edit"> edit shape</label>
+    <label id="pat-edit-lbl" title="Drag a point or an edge (Shift: straight). Double-click an edge: add a curve point. Double-click / right-click a curve point, or select it + Delete: remove it. Ctrl+Z: undo."><input type="checkbox" id="pat-edit"> edit shape</label>
     <span id="pat-editbar" hidden>
       <button id="pat-undo" class="small" title="Ctrl+Z">Undo</button>
       <button id="pat-reset-piece" class="small" disabled>Reset piece</button>
@@ -77,10 +77,18 @@ window.addEventListener('error', (e) => {
     <h2>Body</h2>
     <div class="row"><select id="jobs" style="flex:1;width:auto;min-width:0"></select></div>
     <div class="row"><button id="loadbody">Load body</button><span id="bodyinfo" class="mut"></span></div>
+    <div class="row"><input type="text" id="somax-input" style="flex:1;min-width:0" placeholder="...\somax-char (or its jobs folder)"
+      title="Folder of the bodies: the somax-char checkout or its jobs folder"><button id="somax-ok" class="small">Set</button></div>
+    <div class="row"><span id="somax-path" class="mut small path"></span></div>
+
+    <h2>Projects</h2>
+    <div class="row"><select id="proj-list" style="flex:1;width:auto;min-width:0"></select><button id="proj-open" class="small">Open</button></div>
+    <div class="row"><input type="text" id="proj-name" style="flex:1" placeholder="project name">
+      <button id="proj-save" class="small" title="save the body, garments, shape edits, settings, the drape and its recording">Save</button></div>
+    <div id="proj-info" class="mut small"></div>
+    <div id="proj-root" class="mut small path"></div>
 
     <h2>Garments</h2>
-    <div class="row"><span class="mut" style="flex:0 0 56px">Figure</span>
-      <select id="figure" style="flex:1;min-width:0"><option value="any">any (show all)</option><option value="female">female</option><option value="male">male</option></select></div>
     <div id="slots"></div>
 
     <h2>Mesh</h2>
@@ -233,6 +241,8 @@ window.addEventListener('error', (e) => {
       <select id="ex-mesh" style="flex:1"><option value="game">Game mesh (quads, Retopo size)</option><option value="sim">Simulation mesh (triangles)</option></select></div>
     <div class="row"><label><input type="checkbox" id="ex-body" checked> body</label>
       <label title="remove the body under the clothes (needs the game mesh skinned in the Retopo tab)"><input type="checkbox" id="ex-hide" checked> cut under the clothes</label></div>
+    <div class="row"><label title="start from the job's export/Character.blend of somax-char: textured LOD0, eyes, hair, skeleton and its clips (else the body is rebuilt untextured)"><input type="checkbox" id="ex-base" checked> somax-char character (textures, eyes, hair)</label>
+      <label title="also keep the LOD1 and LOD2 bodies (not cut under the clothes)"><input type="checkbox" id="ex-lods"> LOD1/2</label></div>
     <div class="row"><label><input type="checkbox" id="ex-rig" checked> rig (armature + skin weights)</label></div>
     <div class="row"><span class="mut" style="flex:0 0 64px">Animation</span>
       <select id="ex-clip" style="flex:1"><option value="">(none)</option></select>
