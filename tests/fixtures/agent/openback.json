@@ -1,0 +1,46 @@
+{
+ "presets": [
+  "openback"
+ ],
+ "params": {},
+ "bodies": {
+  "3d74280b": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "openback",
+     "hem_cm": 44.42,
+     "top_cm": 140.77,
+     "strain_p95_pct": 8.71,
+     "ease": {
+      "bust": 3.11,
+      "underbust": 9.67,
+      "waist": 7.14,
+      "high_hip": 4.51,
+      "hip": 7.21
+     }
+    }
+   ]
+  },
+  "db454a70": {
+   "ok": false,
+   "warnings": 1,
+   "garments": [
+    {
+     "preset": "openback",
+     "hem_cm": 46.44,
+     "top_cm": 142.1,
+     "strain_p95_pct": 11.07,
+     "ease": {
+      "bust": 4.37,
+      "underbust": 11.83,
+      "waist": 8.08,
+      "high_hip": 4.4,
+      "hip": 7.49
+     }
+    }
+   ]
+  }
+ }
+}

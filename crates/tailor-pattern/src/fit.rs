@@ -165,7 +165,14 @@ pub fn fit_params(id: &str, current: &BTreeMap<String, f32>, m: &Measure, tight:
             set(&mut p, "rise", m.len("waist_to_crotch") + ease("trousers.rise"));
             used.insert("waist_to_crotch".into(), m.len("waist_to_crotch"));
         }
-        _ => {} // socks: nothing to fit (as in Unity)
+        _ => {
+            // data garments: their `fit` expressions (socks: nothing to fit, as in Unity)
+            if let crate::presets::AnyParams::Spec(sp) = &mut p {
+                for (i, old, new) in sp.spec.fit(&mut sp.vals, m, tight)? {
+                    changes.push(FitChange { name: sp.spec.params[i].name.to_string(), old, new });
+                }
+            }
+        }
     }
     if neck_half > 0.0 {
         used.insert("neck_base".into(), m.g("neck_base"));

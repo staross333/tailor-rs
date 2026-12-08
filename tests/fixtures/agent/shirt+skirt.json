@@ -1,0 +1,67 @@
+{
+ "presets": [
+  "shirt",
+  "skirt"
+ ],
+ "params": {},
+ "bodies": {
+  "3d74280b": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "shirt",
+     "hem_cm": 94.66,
+     "top_cm": 142.36,
+     "strain_p95_pct": 5.86,
+     "ease": {
+      "bust": 9.73,
+      "underbust": 22.74,
+      "waist": 31.27,
+      "high_hip": 19.28
+     }
+    },
+    {
+     "preset": "skirt",
+     "hem_cm": 35.83,
+     "top_cm": 109.38,
+     "strain_p95_pct": 7.01,
+     "ease": {
+      "waist": 5.86,
+      "high_hip": 4.89,
+      "hip": 5.55
+     }
+    }
+   ]
+  },
+  "db454a70": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "shirt",
+     "hem_cm": 97.1,
+     "top_cm": 143.83,
+     "strain_p95_pct": 6.81,
+     "ease": {
+      "bust": 9.75,
+      "underbust": 25.54,
+      "waist": 34.22,
+      "high_hip": 21.32
+     }
+    },
+    {
+     "preset": "skirt",
+     "hem_cm": 40.51,
+     "top_cm": 112.52,
+     "strain_p95_pct": 4.94,
+     "ease": {
+      "waist": 5.1,
+      "high_hip": 9.19,
+      "hip": 5.98
+     }
+    }
+   ]
+  }
+ }
+}

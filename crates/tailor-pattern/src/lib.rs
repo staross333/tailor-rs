@@ -2,6 +2,7 @@
 //! `Tailor.Studio` pattern code). Pattern space is 2D cm; outlines are CCW seen from outside the garment.
 
 pub mod edits;
+pub mod expr;
 pub mod fit;
 pub mod fixture;
 pub mod frame;
@@ -10,12 +11,13 @@ pub mod model;
 pub mod outline;
 pub mod params;
 pub mod presets;
+pub mod spec;
 
 pub use fit::{fit_params, fit_params_framed, FitResult};
 pub use frame::{BodyFrame, Measure};
 pub use model::{Placement, SFold, SGarment, SPiece, SPoint, SSeam};
 pub use outline::{validate, GarmentOut, Validation};
-pub use presets::{default_params, generate, preset, schema, BodyKind, ParamDef, PresetInfo, Slot, PRESETS};
+pub use presets::{all_presets, default_params, generate, preset, schema, BodyKind, ParamDef, PresetInfo, Slot, PRESETS};
 
 use serde::Serialize;
 use std::collections::BTreeMap;

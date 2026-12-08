@@ -271,10 +271,10 @@ export const Sim = {
     const clipChanged = () => { if (R.done && !R.active && S.ready && !S.running) send({ cmd: 'pause' }); };
     $('clip').addEventListener('change', clipChanged);
     $('inplace').addEventListener('change', clipChanged);
-    // the Retopo tab works on the fitted drape: stop any playback, body back to the A-pose, cloth back to its drape
-    // (pause publishes the live positions, on the A-pose after a recording)
+    // the Tailor and Retopo tabs work on the fitted drape: stop any playback, body back to the A-pose, cloth back to
+    // its drape (pause publishes the live positions, on the A-pose after a recording)
     document.addEventListener('tailor:tab', (e) => {
-      if (e.detail.tab !== 'retopo' || R.active || S.game) return;
+      if ((e.detail.tab !== 'retopo' && e.detail.tab !== 'tailor') || R.active || S.game) return;
       document.dispatchEvent(new CustomEvent('tailor:restpose'));
       if (S.ready && !S.running) send({ cmd: 'pause' });
     });

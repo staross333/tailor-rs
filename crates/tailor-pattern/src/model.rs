@@ -90,6 +90,10 @@ pub struct SPiece {
     pub mesh_scale: f32,
     /// RGBA, alpha 0 = the garment's colour.
     pub color: [f32; 4],
+    /// Helper piece (clear strap holding a garment in place): simulated like any piece, drawn see-through in the
+    /// editor, left out of the exports (the skinned game mesh holds without it).
+    #[serde(default)]
+    pub helper: bool,
 }
 
 impl SPiece {
@@ -110,6 +114,7 @@ impl SPiece {
             arm_offset: 0.0,
             mesh_scale: 1.0,
             color: [0.0; 4],
+            helper: false,
         }
     }
 

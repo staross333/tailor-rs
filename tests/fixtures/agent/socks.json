@@ -1,0 +1,34 @@
+{
+ "presets": [
+  "socks"
+ ],
+ "params": {},
+ "bodies": {
+  "3d74280b": {
+   "ok": false,
+   "warnings": 1,
+   "garments": [
+    {
+     "preset": "socks",
+     "hem_cm": 0.2,
+     "top_cm": 22.01,
+     "strain_p95_pct": 23.91,
+     "ease": {}
+    }
+   ]
+  },
+  "db454a70": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "socks",
+     "hem_cm": 0.2,
+     "top_cm": 22.35,
+     "strain_p95_pct": 23.16,
+     "ease": {}
+    }
+   ]
+  }
+ }
+}

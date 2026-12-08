@@ -1,0 +1,67 @@
+{
+  "id": "shell",
+  "label": "Sleeveless shell top",
+  "slot": "top",
+  "fabric": "shirting",
+  "color": [0.55, 0.66, 0.72],
+  "notes": "Woven sleeveless top: front + back with shoulder and side seams, armholes and neckline left open. Edge order as the T-shirt (e0 hem, e1 side, e2 armhole, e3 shoulder, e4 neck, e5 shoulder, e6 armhole, e7 side), so the seams read the same. Armhole drops below the frame underarm by armDrop; straps run along the neck->shoulder line.",
+  "params": [
+    {"name": "bust", "label": "Bust", "default": 96, "min": 70, "max": 140},
+    {"name": "length", "label": "Length below waist", "default": 16, "min": -5, "max": 40},
+    {"name": "hemFlare", "label": "Hem flare (per side)", "default": 2, "min": 0, "max": 10},
+    {"name": "strap", "label": "Strap width", "default": 6, "min": 3, "max": 12},
+    {"name": "neckWidth", "label": "Neck half width", "default": 8, "min": 5, "max": 14},
+    {"name": "neckFront", "label": "Front neck depth", "default": 10, "min": 2, "max": 25},
+    {"name": "neckBack", "label": "Back neck depth", "default": 3, "min": 1, "max": 20},
+    {"name": "armDrop", "label": "Armhole drop", "default": 2.5, "min": 0, "max": 10}
+  ],
+  "fit": [
+    ["bust", "girth.bust + if(tight, 3, 8)"],
+    ["neckWidth", "clamp(girth.neck_base / 5.2 + 1, 5, 14)"]
+  ],
+  "let": [
+    ["bw", "bust / 4"],
+    ["hw", "bw + hemFlare"],
+    ["ua", "underarm_y - armDrop"],
+    ["sl", "hypot(shoulder_x - neckWidth, neck_y - shoulder_y)"],
+    ["st", "min(strap / sl, 0.9)"],
+    ["sox", "lerp(neckWidth, shoulder_x, st)"],
+    ["soy", "lerp(neck_y, shoulder_y, st)"],
+    ["a1x", "bw - 2"],
+    ["a1y", "ua + 3"],
+    ["a2x", "sox + 0.8"],
+    ["a2y", "lerp(ua, soy, 0.6)"]
+  ],
+  "pieces": [
+    {"id": "front", "name": "Front", "place": "Front", "clearance": 4,
+     "let": [["nd", "neckFront"]],
+     "pts": [
+       ["c", "-hw", "-length"],
+       ["c", "hw", "-length"],
+       ["c", "bw", "ua"], ["s", "a1x", "a1y"], ["s", "a2x", "a2y"],
+       ["c", "sox", "soy"],
+       ["c", "neckWidth", "neck_y"], ["s", "neckWidth * 0.75", "neck_y - nd * 0.7"], ["s", 0, "neck_y - nd"], ["s", "-neckWidth * 0.75", "neck_y - nd * 0.7"],
+       ["c", "-neckWidth", "neck_y"],
+       ["c", "-sox", "soy"], ["s", "-a2x", "a2y"], ["s", "-a1x", "a1y"],
+       ["c", "-bw", "ua"]
+     ]},
+    {"id": "back", "name": "Back", "place": "Back", "clearance": 4,
+     "let": [["nd", "neckBack"]],
+     "pts": [
+       ["c", "-hw", "-length"],
+       ["c", "hw", "-length"],
+       ["c", "bw", "ua"], ["s", "a1x + 0.6", "a1y"], ["s", "a2x - 0.3", "a2y"],
+       ["c", "sox", "soy"],
+       ["c", "neckWidth", "neck_y"], ["s", "neckWidth * 0.75", "neck_y - nd * 0.7"], ["s", 0, "neck_y - nd"], ["s", "-neckWidth * 0.75", "neck_y - nd * 0.7"],
+       ["c", "-neckWidth", "neck_y"],
+       ["c", "-sox", "soy"], ["s", "-a2x + 0.3", "a2y"], ["s", "-a1x - 0.6", "a1y"],
+       ["c", "-bw", "ua"]
+     ]}
+  ],
+  "seams": [
+    ["front", 1, "back", 7],
+    ["front", 7, "back", 1],
+    ["front", 3, "back", 5],
+    ["front", 5, "back", 3]
+  ]
+}

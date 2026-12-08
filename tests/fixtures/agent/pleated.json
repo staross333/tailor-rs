@@ -1,0 +1,42 @@
+{
+ "presets": [
+  "pleated"
+ ],
+ "params": {},
+ "bodies": {
+  "3d74280b": {
+   "ok": false,
+   "warnings": 1,
+   "garments": [
+    {
+     "preset": "pleated",
+     "hem_cm": 47.41,
+     "top_cm": 110.42,
+     "strain_p95_pct": 12.06,
+     "ease": {
+      "waist": 8.41,
+      "high_hip": 14.34,
+      "hip": 7.76
+     }
+    }
+   ]
+  },
+  "db454a70": {
+   "ok": false,
+   "warnings": 2,
+   "garments": [
+    {
+     "preset": "pleated",
+     "hem_cm": 49.99,
+     "top_cm": 111.23,
+     "strain_p95_pct": 14.76,
+     "ease": {
+      "waist": 8.09,
+      "high_hip": 14.18,
+      "hip": 9.51
+     }
+    }
+   ]
+  }
+ }
+}

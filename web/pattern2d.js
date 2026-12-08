@@ -100,7 +100,8 @@ export class PatternView {
     this.anchors = new Map();   // 'garment key|piece id' -> [ax, ay]: pieces stay put while being edited
     this.sel = null;            // {gkey, src piece id, k: source control index or -1}
     this.svg = el('svg', { class: 'pat-svg' }, container);
-    const defs = el('defs', {}, this.svg);
+    const defs = this.defs = el('defs', {}, this.svg);
+    this.fabricPats = new Map();  // 'url|size' -> pattern id (Material tab fabrics)
     const g1 = el('pattern', { id: 'grid10', width: 10, height: 10, patternUnits: 'userSpaceOnUse' }, defs);
     el('path', { d: 'M10 0H0V10', class: 'pat-g1', fill: 'none', stroke: '#2a2e37', 'stroke-width': 0.08 }, g1);
     const g5 = el('pattern', { id: 'grid50', width: 50, height: 50, patternUnits: 'userSpaceOnUse' }, defs);
@@ -158,10 +159,23 @@ export class PatternView {
     if (this.opts.retopo) this._render();
   }
 
-  /** Piece colours: {garment key: {piece number (outline order): css colour}}. */
+  /** Piece fills: {garment key: {piece number (outline order): css colour | {color, tex: tile image url, size: tile cm}}}. */
   setFills(fills) {
     this.fills = fills || {};
     this._render();
+  }
+
+  /** id of an SVG pattern repeating the tile image `url` every `size` cm (world units, y up like the pieces). */
+  _fabricPattern(url, size) {
+    const k = url + '|' + size;
+    let id = this.fabricPats.get(k);
+    if (!id) {
+      id = 'fab' + this.fabricPats.size;
+      this.fabricPats.set(k, id);
+      const p = el('pattern', { id, width: size, height: size, patternUnits: 'userSpaceOnUse', patternTransform: 'scale(1,-1)' }, this.defs);
+      el('image', { href: url, width: size, height: size, preserveAspectRatio: 'none' }, p);
+    }
+    return id;
   }
 
   /** Picking mode (Material tab): a click (not a drag) on a piece calls onPick(key, pieceNo, event). */
@@ -270,11 +284,18 @@ export class PatternView {
     const pg = el('g', { class: 'pat-piece', 'data-piece': g.key + '|' + pieceNo });
     if (info.node && info.node.parentNode === ctx.grp) ctx.grp.replaceChild(pg, info.node); else ctx.grp.appendChild(pg);
     info.node = pg;
-    const mat = this.fills[g.key] && this.fills[g.key][pieceNo];   // material colour (Material tab)
+    const f = this.fills[g.key] && this.fills[g.key][pieceNo];     // material (Material tab): colour, fabric tile
+    const mat = f && (typeof f === 'string' ? { color: f } : f);
+    const points = poly.map((q) => q[0].toFixed(3) + ',' + q[1].toFixed(3)).join(' ');
     el('polygon', {
-      points: poly.map((q) => q[0].toFixed(3) + ',' + q[1].toFixed(3)).join(' '),
-      fill: mat || `hsl(${hue} 55% 60% / 0.20)`, 'fill-opacity': mat ? 0.9 : 1, stroke: 'none', class: 'pat-fill',
+      points, fill: mat ? mat.color : `hsl(${hue} 55% 60% / 0.20)`, 'fill-opacity': mat ? 0.9 : 1, stroke: 'none', class: 'pat-fill',
     }, pg);
+    if (mat && mat.tex) {
+      el('polygon', {
+        points, fill: `url(#${this._fabricPattern(mat.tex, mat.size)})`, stroke: 'none', 'pointer-events': 'none',
+        style: 'mix-blend-mode:multiply',
+      }, pg);
+    }
     const mesh = !preview && this.opts.mesh && this.meshes ? this.meshes[g.key] : null;
     if (mesh && mesh.byPiece[pieceNo]) {
       // triangulated mesh of the piece (same transform as the outline): one path of closed triangles

@@ -44,6 +44,8 @@ pub struct PieceOut {
     pub collar_r0: f32,
     pub collar_stand: f32,
     pub collar_half_neck: f32,
+    /// helper piece (see `SPiece::helper`)
+    pub helper: bool,
     /// control points (smooth / corner) of the outline
     pub control: Vec<SPoint>,
     /// dense CCW outline, implicitly closed
@@ -147,6 +149,7 @@ fn piece_out(p: &SPiece) -> PieceOut {
         collar_r0: p.collar_r0,
         collar_stand: p.collar_stand,
         collar_half_neck: p.collar_half_neck,
+        helper: p.helper,
         control: p.pts.clone(),
         area: poly2d::signed_area(&polygon),
         bbox: [mn.x, mn.y, mx.x, mx.y],

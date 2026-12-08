@@ -263,7 +263,7 @@ front: 61.5 cm / 0.6 = 102.5); the helpers in `unity.rs` / `poly.rs` / the latti
 
 ## M3 (Garment mesh + arrangement): what to check in the page
 
-**1 Tailor > Mesh** (below the garment slots): spacing slider 0.6-3 cm (default 1.2), style Grid / Irregular, **Build & arrange**
+**1 Tailor > Mesh** (below the garment list): spacing slider 0.6-3 cm (default 1.2), style Grid / Irregular, **Build & arrange**
 (also automatic, debounced, when a garment / slider / spacing changes and a body is loaded), then in the 3D view the arranged garments
 around the body: colour per piece, double sided, "transparent", "wireframe", "seam guides" (thin yellow lines between the two particles
 of every seam pair: they are the gaps the solver will close). The 2D view has a **mesh** checkbox in its toolbar: the triangulation of

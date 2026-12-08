@@ -66,8 +66,11 @@ def list_projects() -> list[dict]:
                 d = json.load(f)
         except (OSError, ValueError):
             continue
+        gs = d.get("garments") or []
+        if isinstance(gs, dict):   # older projects: {top|bottom|feet: garment or null}
+            gs = list(gs.values())
         out.append({"name": n, "job": d.get("job"), "scan_name": d.get("scan_name", ""),
-                    "garments": [g.get("preset") for g in (d.get("garments") or {}).values() if g and g.get("preset")],
+                    "garments": [g.get("preset") for g in gs if isinstance(g, dict) and g.get("preset")],
                     "modified": os.path.getmtime(pj),
                     "sim": os.path.isfile(os.path.join(root, n, "sim.npz")),
                     "rec": os.path.isfile(os.path.join(root, n, "rec.npz"))})

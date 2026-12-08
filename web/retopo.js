@@ -109,11 +109,11 @@ function parseSkin(buf) {
 function applyBodyMask(on) {
   const body = R.ctx.bodyMesh && R.ctx.bodyMesh();
   if (!body) return;
-  const g = body.geometry, h = R.skin && R.skin.hide;
+  const g = body.geometry;
   if (!g.userData.fullIndex) g.userData.fullIndex = g.index;
   const full = g.userData.fullIndex;
-  const ok = on && h && h.length === g.attributes.position.count;
-  const want = ok ? h : null;
+  const ok = on && R.skin && R.skin.hide.length === g.attributes.position.count;
+  const want = ok ? hideMask(full.array) : null, h = want;
   if (g.userData.maskOf === want) return;
   g.userData.maskOf = want;
   if (!want) { g.setIndex(full); return; }
@@ -122,6 +122,28 @@ function applyBodyMask(on) {
     if (!(h[src[t]] && h[src[t + 1]] && h[src[t + 2]])) keep.push(src[t], src[t + 1], src[t + 2]);
   }
   g.setIndex(new R.ctx.THREE.BufferAttribute(new Uint32Array(keep), 1));
+}
+
+/** The skin's cloth cover moved by the "Cut margin" (cm): whole rings of body edges shrunk (< 0, skin kept along the
+ *  openings) or grown (> 0, a safer cut), as skin.hide_offset does for the export. Cached per skin and margin. */
+function hideMask(index) {
+  const s = R.skin, cm = +$('rt-hidem').value;
+  if (s.maskCm === cm && s.mask) return s.mask;
+  const el = (s.hdr.hide_edge_mm || 10) / 1000, off = cm / 100;
+  const rings = Math.abs(off) < 1e-6 ? 0 : Math.ceil(Math.abs(off) / el - 1e-6), grow = off > 0;
+  let m = Uint8Array.from(s.hide);
+  for (let r = 0; r < rings; r++) {
+    const n = m.slice();
+    for (let t = 0; t < index.length; t += 3) {
+      for (let j = 0; j < 3; j++) {
+        const a = index[t + j], b = index[t + (j + 1) % 3];
+        if (grow) { if (m[b]) n[a] = 1; if (m[a]) n[b] = 1; } else { if (!m[b]) n[a] = 0; if (!m[a]) n[b] = 0; }
+      }
+    }
+    m = n;
+  }
+  s.mask = m; s.maskCm = cm;
+  return m;
 }
 
 /** The skin belongs to the shown game mesh (same vertex count and size)? */
@@ -181,6 +203,8 @@ function updateWeights() {
 function recolor() {
   if (!R.mesh || !R.patchCol) return;
   const ca = R.mesh.geometry.attributes.color;
+  if (assetView()) R.ctx.dress(R.mesh, { uv: R.data.uv, pid: R.data.pid, vmap: R.data.tris });   // fabrics / bake
+  else R.ctx.undress(R.mesh);
   if (assetView()) {
     // Material / Export tabs: the piece colours of the cloth (its material, else the piece colour), per game vertex piece
     const cols = R.ctx.pieceColors(), tris = R.data.tris, pid = R.data.pid, c = ca.array;
@@ -228,7 +252,10 @@ function wantQuad() { return R.active ? quadTopology() : assetView(); }
 function clearObjects() {
   if (R.group) {
     R.ctx.scene.remove(R.group);
-    for (const c of R.group.children) { c.geometry.dispose(); c.material.dispose(); }
+    for (const c of R.group.children) {
+      c.geometry.dispose();
+      for (const mt of new Set([].concat(c.material, c.userData.plainMat || [], c.userData.dressed || []))) mt.dispose();
+    }
   }
   R.group = R.mesh = R.wire = null;
 }
@@ -458,6 +485,9 @@ export const Retopo = {
     updateWeights();                                    // slider state of the "fully skinned" box (browsers keep it on reload)
     $('rt-wcol').onchange = recolor;
     $('rt-hidebody').onchange = applyView;
+    const cutMargin = () => { const v = +$('rt-hidem').value; $('rt-hidemval').textContent = (v > 0 ? '+' : '') + v.toFixed(1) + ' cm'; applyView(); };
+    $('rt-hidem').oninput = cutMargin;
+    cutMargin();                                        // label of the browser-kept value on reload
     $('rt-clip').onmousedown = syncClips;
     $('rt-clip').onchange = () => { gameButtons(); if (R.live) startGame(); };
     $('rt-inplace').onchange = () => { if (R.live) startGame(); };

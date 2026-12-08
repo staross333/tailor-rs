@@ -11,7 +11,7 @@ const SETTINGS = [
   'mesh-sp', 'mesh-style', 'mesh-auto',
   'sim-sub', 'sim-auto', 'sim-bend', 'sim-fric', 'sim-grav', 'sim-slow', 'sim-self', 'sim-gpu',
   'rec-sec',
-  'rt-topo', 'rt-sp', 'rt-flat', 'rt-view', 'rt-fullskin', 'rt-lo', 'rt-hi', 'rt-maxd', 'rt-wcol', 'rt-hidebody', 'rt-clip', 'rt-inplace',
+  'rt-topo', 'rt-sp', 'rt-flat', 'rt-view', 'rt-fullskin', 'rt-lo', 'rt-hi', 'rt-maxd', 'rt-wcol', 'rt-hidebody', 'rt-hidem', 'rt-clip', 'rt-inplace',
   'ex-mesh', 'ex-body', 'ex-hide', 'ex-base', 'ex-lods', 'ex-rig', 'ex-clip', 'ex-inplace', 'ex-cloth', 'ex-path',
 ];
 const CLIP_COPIES = ['rt-clip', 'ex-clip'];       // filled from the Animation clip list on demand

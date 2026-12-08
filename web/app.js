@@ -123,13 +123,21 @@ function animate() {
 animate();
 
 // ---------- tabs ----------
+// Tailor and Retopo work on the drape: the body stays in the rest A-pose there (sim.js puts the cloth back on its
+// drape), the clip frames only pose it in the other tabs
+let curTab = document.querySelector('#tabs button.on')?.dataset.tab || 'tailor';
+const restTab = () => curTab === 'tailor' || curTab === 'retopo';
 for (const b of document.querySelectorAll('#tabs button')) {
   b.onclick = () => {
     for (const x of document.querySelectorAll('#tabs button')) x.classList.toggle('on', x === b);
     for (const t of document.querySelectorAll('.tab')) t.hidden = t.id !== 'tab-' + b.dataset.tab;
     const st = document.getElementById('side-title');
     if (st) st.textContent = b.dataset.tab;
+    const was = curTab;
+    curTab = b.dataset.tab;
     document.dispatchEvent(new CustomEvent('tailor:tab', { detail: { tab: b.dataset.tab } }));
+    // back from a rest-pose tab: show the recorded frame the clip is on again
+    if (was !== curTab && (was === 'tailor' || was === 'retopo') && !restTab() && playable() && A.frames[A.frame]) showFrame(A.frame);
   };
 }
 
@@ -434,7 +442,8 @@ async function prefetch(tok) {
       if (!r.ok) throw new Error(`frame ${f}: ${r.status}`);
       A.frames[f] = new Float32Array(await r.arrayBuffer());
       A.loaded++;
-      if (f === A.frame && !A.playing && playable()) showFrame(f);   // else the body stays in the pose the cloth is on
+      // else the body stays in the pose the cloth is on (always the A-pose in the Tailor / Retopo tabs)
+      if (f === A.frame && !A.playing && playable() && !restTab()) showFrame(f);
       if (f % 8 === 0) updateAnimInfo();
     }
   };
@@ -541,7 +550,8 @@ function clearGroup(g) {
   for (const c of [...g.children]) {
     g.remove(c);
     if (c.geometry) c.geometry.dispose();
-    if (c.material) c.material.dispose();
+    // a dressed cloth (materials.js): several materials, and its own one kept aside
+    for (const mt of new Set([].concat(c.material || [], c.userData.plainMat || [], c.userData.dressed || []))) mt.dispose();
     const labels = [];
     c.traverse((o) => { if (o.element) labels.push(o); });
     for (const o of labels) o.removeFromParent(); // CSS2DObject removes its DOM element on 'removed'
@@ -711,8 +721,12 @@ let garmentMesh = null, garmentWire = null, garmentSeams = null, garmentData = n
 
 function pieceColorTable(m) {
   // one colour per global piece: its material (Material tab), else the piece's own colour when set (alpha > 0), else a
-  // hue per garment varied per piece
+  // hue per garment varied per piece; white under a baked texture (it holds the colours)
   const cols = [];
+  if (Materials.baked()) {
+    for (const g of m.hdr.garments) for (const _ of g.pieces) cols.push(new THREE.Color(1, 1, 1));
+    return cols;
+  }
   m.hdr.garments.forEach((g, gi) => {
     const base = [0.58, 0.08, 0.35, 0.82][gi % 4];
     const s = m.slots && m.slots[gi], key = s ? s.slot + ':' + s.preset : '';
@@ -730,8 +744,11 @@ function applyGarmentToggles() {
   garmentGroup.visible = $('g3d-show').checked;
   if (garmentMesh) {
     const t = $('g3d-transp').checked;
-    garmentMesh.material.transparent = t; garmentMesh.material.opacity = t ? 0.55 : 1; garmentMesh.material.depthWrite = !t;
-    garmentMesh.material.needsUpdate = true;
+    for (const mt of [].concat(garmentMesh.material)) {        // an array when dressed in several fabrics
+      if (mt.userData.helper) continue;                        // clear straps stay clear
+      mt.transparent = t; mt.opacity = t ? 0.55 : 1; mt.depthWrite = !t;
+      mt.needsUpdate = true;
+    }
   }
   if (garmentWire) garmentWire.visible = $('g3d-wire').checked;
   if (garmentSeams) garmentSeams.visible = $('g3d-seams').checked;
@@ -743,17 +760,27 @@ function fillPieceColors(m, c) {
   for (let i = 0; i < m.hdr.vcount; i++) { const k = cols[m.pid[i]]; c[3 * i] = k.r; c[3 * i + 1] = k.g; c[3 * i + 2] = k.b; }
 }
 
-// Material tab changed: new piece colours on the cloth (a strain / motion overlay repaints over them on its next frame)
+/** The cloth in its materials (fabric tiles or the baked atlas, materials.js), then the view toggles on them. */
+function dressCloth() {
+  Materials.dress(garmentMesh, { uv: garmentData.uv, pid: garmentData.pid, vmap: null });
+  applyGarmentToggles();
+}
+
+// Material tab changed: new piece colours / fabrics on the cloth (a strain / motion overlay repaints over them on its next frame)
 document.addEventListener('tailor:materials', () => {
   if (!garmentMesh || !garmentData) return;
   fillPieceColors(garmentData, garmentColors0);
   const ca = garmentMesh.geometry.attributes.color;
   if (!$('sim-strain').checked && !$('rec-dev').checked) { ca.array.set(garmentColors0); ca.needsUpdate = true; }
+  dressCloth();
 });
 
 function showGarmentMesh(m) {
   clearGroup(garmentGroup);
   garmentMesh = garmentWire = garmentSeams = null;
+  // first: the piece colours ask Materials.baked(), which checks the bake against this mesh (garmentData); with the
+  // previous mesh there a bake made before a garment was added counted as current and every piece went white
+  garmentData = m;
   if (!m) return;
   const V = m.hdr.vcount;
   const geo = new THREE.BufferGeometry();
@@ -764,7 +791,6 @@ function showGarmentMesh(m) {
   geo.setIndex(new THREE.BufferAttribute(m.tris, 1));
   geo.computeVertexNormals();
   geo.computeBoundingSphere();
-  garmentData = m;
   garmentColors0 = c.slice();
   geo.attributes.position.setUsage(THREE.DynamicDrawUsage);
   geo.attributes.color.setUsage(THREE.DynamicDrawUsage);
@@ -786,7 +812,7 @@ function showGarmentMesh(m) {
   garmentSeams = new THREE.LineSegments(sg, new THREE.LineBasicMaterial({ color: 0xffe14d, transparent: true, opacity: 0.9, depthTest: false }));
   garmentSeams.renderOrder = 4; garmentSeams.frustumCulled = false;
   garmentGroup.add(garmentSeams);
-  applyGarmentToggles();
+  dressCloth();
 }
 /** What the simulation drives: particle positions (same order as the mesh) and a strain colour overlay. */
 const GarmentView = {
@@ -837,6 +863,8 @@ Retopo.init({
   positions: () => (garmentMesh ? garmentMesh.geometry.attributes.position.array : null),
   bodyMesh: () => S.bodyMesh,                       // the skin's hide mask removes its triangles under the clothes
   pieceColors: () => (garmentData ? pieceColorTable(garmentData) : []),   // Material / Export views colour the game mesh
+  dress: (mesh, src) => Materials.dress(mesh, src),                        // ... and put the fabrics / the bake on it
+  undress: (mesh) => Materials.undress(mesh),
 });
 // debug bridge (python/toile/debug.py): what the server-side dev tools can reach as `T` in /api/debug/eval
 Debug.init({
@@ -847,7 +875,7 @@ Debug.init({
 
 const infoReady = loadInfo();
 const garmentsReady = Garments.init();
-Materials.init({ patternView: () => Garments.patternView() });
+Materials.init({ patternView: () => Garments.patternView(), garmentData: () => garmentData });
 Export.init({
   request: () => Garments.request(),
   materials: () => Materials.forExport(garmentData),

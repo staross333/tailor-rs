@@ -1,0 +1,46 @@
+{
+ "presets": [
+  "trousers"
+ ],
+ "params": {},
+ "bodies": {
+  "3d74280b": {
+   "ok": false,
+   "warnings": 2,
+   "garments": [
+    {
+     "preset": "trousers",
+     "hem_cm": 3.42,
+     "top_cm": 104.05,
+     "strain_p95_pct": 8.38,
+     "ease": {
+      "high_hip": 5.04,
+      "hip": 7.24,
+      "thigh_L": 13.14,
+      "knee_L": 16.48,
+      "calf_L": 13.73
+     }
+    }
+   ]
+  },
+  "db454a70": {
+   "ok": false,
+   "warnings": 2,
+   "garments": [
+    {
+     "preset": "trousers",
+     "hem_cm": 5.13,
+     "top_cm": 105.77,
+     "strain_p95_pct": 8.08,
+     "ease": {
+      "high_hip": 4.13,
+      "hip": 7.64,
+      "thigh_L": 14.94,
+      "knee_L": 16.02,
+      "calf_L": 13.27
+     }
+    }
+   ]
+  }
+ }
+}

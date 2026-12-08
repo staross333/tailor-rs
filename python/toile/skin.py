@@ -27,7 +27,8 @@ HIDE_RAY = 0.15         # m: a body vertex is covered if the ray along its norma
 HIDE_RAY_LEG = 0.35     # m: ... for the legs (an inner thigh sees a long skirt beyond the other leg)
 HIDE_COVER = 0.03       # m: ... or the game mesh passes this close outside it (grazing rays at the folds)
 HIDE_SAME = 0.045       # m: the body under that cloth point within this of the body vertex (or the same limb for rays)
-HIDE_MARGIN = 0.015     # m: kept visible along the cloth openings (neck, sleeve ends, hems)
+HIDE_OFFSET = -0.015    # m: default cut offset from the cloth cover: < 0 keeps that much skin along the openings (neck,
+                        # sleeve ends, hems), > 0 cuts further (a coarse collar dipping into the neck); "Cut margin" slider
 HIDE_EVERY = 10         # clip frames: covered in every sampled frame of the clip
 HIDE_SIM_DEV = 0.08     # m: game vertices deviating more than this from the skinning (swinging: a skirt hem) cover the
                         # body only where their recorded positions do too (the sleeves, ~5 cm in a noisy recording,
@@ -173,6 +174,28 @@ def _ring(mask: np.ndarray, edges: np.ndarray, grow: bool) -> np.ndarray:
     return m
 
 
+def body_edges(tris: np.ndarray) -> np.ndarray:
+    tris = tris.astype(np.int64)
+    return np.unique(np.sort(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [0, 2]]]), 1), axis=0)
+
+
+def mean_edge(verts: np.ndarray, edges: np.ndarray) -> float:
+    return float(np.linalg.norm(verts[edges[:, 0]] - verts[edges[:, 1]], axis=1).mean())
+
+
+def hide_offset(cover: np.ndarray, verts: np.ndarray, tris: np.ndarray, offset: float = HIDE_OFFSET) -> np.ndarray:
+    """The hide mask from the cloth cover (`body_hide_mask`) moved by offset (m) over the body: shrunk (< 0, skin kept
+    along the openings) or grown (> 0, a safer cut), in whole rings of body edges (same as the browser)."""
+    cover = np.asarray(cover, bool)
+    if not len(cover) or abs(offset) < 1e-6:
+        return cover
+    edges = body_edges(tris)
+    rings = int(np.ceil(abs(offset) / max(mean_edge(verts, edges), 1e-4) - 1e-6))
+    for _ in range(rings):
+        cover = _ring(cover, edges, offset > 0)
+    return cover
+
+
 def _limb(parts: np.ndarray) -> np.ndarray:
     """0 trunk (core, legs, feet), 1 left arm, 2 right arm (body parts 1/2 and 3/4)."""
     g = np.zeros(len(parts), np.int8)
@@ -221,10 +244,10 @@ def body_hide_mask(body, pkg: dict, mats: np.ndarray, bind: np.ndarray, meshes: 
     (`hide_variants`); a body vertex is hidden if one variant covers it in every sampled frame.
     Covered: the ray along the body normal hits the game mesh within HIDE_RAY (HIDE_RAY_LEG for the legs: inner thighs
     see the skirt beyond the other leg) over the same limb (the shirt side does not cover the inner arm), or the game mesh
-    passes within HIDE_COVER outside the skin over the body around it. Small holes closed, then HIDE_MARGIN of skin kept
-    along the openings. bool per body vertex."""
+    passes within HIDE_COVER outside the skin over the body around it. Small holes closed. bool per body vertex: the cloth
+    cover; `hide_offset` then moves its border (skin kept along the openings, or a safer cut)."""
     verts, tris = pkg["verts"], pkg["tris"].astype(np.int64)
-    edges = np.unique(np.sort(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [0, 2]]]), 1), axis=0)
+    edges = body_edges(tris)
     parts = np.asarray(body.parts())
     limb = _limb(parts)
     leg = (parts == 5) | (parts == 6)
@@ -269,12 +292,8 @@ def body_hide_mask(body, pkg: dict, mats: np.ndarray, bind: np.ndarray, meshes: 
         if stats is not None:
             stats.setdefault("variants", []).append([vi, int(cov.sum()), int(hidden.sum())])
     hidden = _ring(_ring(hidden, edges, True), edges, False)                    # close pinholes
-    el = np.linalg.norm(verts[edges[:, 0]] - verts[edges[:, 1]], axis=1).mean()
-    rings = max(1, int(np.ceil(HIDE_MARGIN / max(el, 1e-4))))
     if stats is not None:
-        stats.update(closed=int(hidden.sum()), edge_mm=float(el * 1000), rings=rings)
-    for _ in range(rings):
-        hidden = _ring(hidden, edges, False)
+        stats.update(closed=int(hidden.sum()), edge_mm=mean_edge(verts, edges) * 1000)
     return hidden
 
 
@@ -294,11 +313,13 @@ def lbs(dense_w: np.ndarray, mats: np.ndarray, p: np.ndarray) -> np.ndarray:
     return np.einsum("mab,mb->ma", mv[:, :, :3], p) + mv[:, :, 3]
 
 
-def skin_retopo(rt, x0: np.ndarray, frames: list, mats: np.ndarray, pkg: dict, nearest_vertex, sdf=None, body=None) -> dict:
+def skin_retopo(rt, x0: np.ndarray, frames: list, mats: np.ndarray, pkg: dict, nearest_vertex, sdf=None, body=None,
+                helper=None) -> dict:
     """rt: Retopo of the simulated GarmentSet; x0: cloth particles draped on the rest pose (bind); frames: recorded
     frame_bytes (pos + strain per particle) for clip frames 0..F-1; mats: the clip's skin matrices; sdf: rest-pose body
     SDF (distance of the cloth from the body: only touching cloth takes the body weights, see `loose_weights`; the bind is
-    pushed out to PUSH from the body); body: the rigged body (the mask of the body hidden under the clothes, "hide")."""
+    pushed out to PUSH from the body); body: the rigged body (the mask of the body hidden under the clothes, "hide");
+    helper: per global piece, True = helper piece (not exported: it hides no skin)."""
     idx, bary = rt.locator()
     idx = np.asarray(idx, np.int64)
     bary = np.asarray(bary, np.float32)
@@ -333,10 +354,13 @@ def skin_retopo(rt, x0: np.ndarray, frames: list, mats: np.ndarray, pkg: dict, n
         dev = np.maximum(dev, d)
         dev_mean += d / F
     dev_s = smooth(dev, edges, SMOOTH_DEV).astype(np.float32)
-    hide = (body_hide_mask(body, pkg, mats, bind, hide_variants(skinned, Y, dev), np.asarray(rt.tris(), np.int64), nearest_vertex)
+    cover = np.asarray(rt.tris(), np.int64)
+    if helper is not None and np.any(helper):
+        cover = cover[~np.asarray(helper, bool)[np.asarray(rt.piece_ids(), np.int64)[cover[:, 0]]]]
+    hide = (body_hide_mask(body, pkg, mats, bind, hide_variants(skinned, Y, dev), cover, nearest_vertex)
             if body is not None else np.zeros(0, bool))
     return {"bind": bind, "jidx": jidx, "jw": jw, "dev": dev_s, "dev_raw": dev, "dev_mean": dev_mean, "skinned": skinned,
-            "hide": hide}
+            "hide": hide, "hide_edge_mm": mean_edge(pkg["verts"], body_edges(pkg["tris"])) * 1000 if len(hide) else 0.0}
 
 
 def sim_weight(dev: np.ndarray, lo: float, hi: float) -> np.ndarray:
@@ -443,12 +467,13 @@ class GameCloth:
 def payload(sk: dict, extra: dict) -> bytes:
     """u32 header_len, JSON header (padded to 4), f32 dev[M] (m, smoothed max over the clip of |sim - skinned|),
     f32 dev_mean[M], u32 joint[M*4], f32 weight[M*4], f32 bind[M*3], f32 skinned[F*M*3] (clip frames 0..F-1),
-    u8 hide[body_vcount] (1 = body vertex hidden under the clothes; padded to 4 bytes)."""
+    u8 hide[body_vcount] (1 = body vertex under the cloth cover, before the cut offset `hide_offset`, which the browser
+    applies itself in rings of hide_edge_mm; padded to 4 bytes)."""
     M, F = len(sk["bind"]), len(sk["skinned"])
     d = sk["dev"]
     hide = sk.get("hide", np.zeros(0, bool)).astype(np.uint8)
     header = {"mcount": M, "frames": F, "influences": MAX_INFLUENCES, "body_vcount": int(len(hide)),
-              "hidden": int(hide.sum()),
+              "hidden": int(hide.sum()), "hide_edge_mm": float(sk.get("hide_edge_mm", 0.0)),
               "under_2cm": float((d < 0.02).mean()), "under_5cm": float((d < 0.05).mean()),
               "p50_cm": float(np.percentile(d, 50) * 100), "max_cm": float(d.max() * 100), **extra}
     hb = json.dumps(header).encode("utf-8")

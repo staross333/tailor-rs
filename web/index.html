@@ -88,8 +88,9 @@ window.addEventListener('error', (e) => {
     <div id="proj-info" class="mut small"></div>
     <div id="proj-root" class="mut small path"></div>
 
-    <h2>Garments</h2>
+    <h2>Garments<button id="g-add" class="small h2-btn" title="add a garment">+</button></h2>
     <div id="slots"></div>
+    <div id="slots-empty" class="mut small">no garment yet: click + to add one</div>
 
     <h2>Mesh</h2>
     <div class="row"><span class="mut" style="flex:0 0 56px">Spacing</span>
@@ -206,6 +207,8 @@ window.addEventListener('error', (e) => {
       <input type="range" id="rt-maxd" min="1" max="30" step="1" value="10"></div>
     <div class="row"><label><input type="checkbox" id="rt-wcol"> colour by sim weight (blue = skinned, red = simulated)</label></div>
     <div class="row"><label><input type="checkbox" id="rt-hidebody" checked> hide the body under the clothes</label></div>
+    <div class="sl" title="where the body cut sits relative to the cloth cover: negative keeps that much skin along the openings (neck, sleeves, hems), positive cuts further under the cloth (safer when the skin shows through a coarse collar, but may open a gap). Used by the export too"><div class="sl-h"><span>Cut margin</span><span class="mono" id="rt-hidemval">-1.5 cm</span></div>
+      <input type="range" id="rt-hidem" min="-3" max="3" step="0.5" value="-1.5"></div>
     <div id="rt-wstats" class="mut small"></div>
 
     <h2>Game cloth (live)</h2>
@@ -221,9 +224,20 @@ window.addEventListener('error', (e) => {
     <div id="mt-list" class="swatches"></div>
     <div class="row"><input type="text" id="mt-name" style="flex:1" placeholder="name"><input type="color" id="mt-color" title="colour">
       <button id="mt-del" class="small ghost" title="delete this material">Delete</button></div>
+    <div class="row"><select id="mt-fabric" style="flex:1;width:auto;min-width:0" title="fabric texture: repeated over the pattern pieces along the grain, tinted by the colour"></select>
+      <span class="mut small" style="flex:0 0 auto">scale</span>
+      <input type="number" id="mt-fscale" min="0.25" max="8" step="0.25" value="1" style="flex:0 0 58px;width:58px" title="size of the weave (1 = about real size; larger reads better on a game texture)"></div>
     <div class="mut small">Click a piece in the pattern to fill it with the selected material (click again to clear,
       shift-click for the whole garment).</div>
     <div class="row"><button id="mt-fillall" class="small">Fill all pieces</button><button id="mt-clear" class="small ghost">Clear all</button></div>
+
+    <h2>Bake</h2>
+    <div class="mut small">Blender packs the pieces into one texture (UV atlas) and bakes their colour, normal and roughness:
+      the 3D view shows it and the export uses it.</div>
+    <div class="row"><select id="mt-bsize" style="flex:0 0 90px;width:90px" title="atlas size (pixels)"><option value="1024">1024</option><option value="2048" selected>2048</option><option value="4096">4096</option></select>
+      <button id="mt-bake" style="flex:1">Bake textures</button></div>
+    <div class="row"><label><input type="checkbox" id="mt-bview" checked> show the baked texture in 3D</label></div>
+    <div id="mt-bstat" class="mut small"></div>
 
     <h2>Palette</h2>
     <div class="row"><select id="mt-harmony" style="flex:1"></select><input type="color" id="mt-base" value="#3d5a80" title="base colour"></div>
@@ -260,6 +274,13 @@ window.addEventListener('error', (e) => {
 </div>
 </section>
 </main>
+<div id="gpick" class="modal-back" hidden>
+  <div class="modal" role="dialog" aria-labelledby="gpick-ttl">
+    <div class="modal-head"><span id="gpick-ttl" class="ttl">Add a garment</span>
+      <button id="gpick-close" class="ghost small" title="close (Esc)">✕</button></div>
+    <div id="gpick-list" class="modal-body"></div>
+  </div>
+</div>
 <script type="module" src="/app.js"></script>
 </body>
 </html>

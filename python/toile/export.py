@@ -24,7 +24,6 @@ from .config import load_config, save_config, toile_dir
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "blender_export.py")
 SKIN_RGB = (0.851, 0.663, 0.553)          # the body colour of the 3D view
-DEFAULT_RGB = (0.62, 0.62, 0.60)          # pieces without a material
 GAME_LIFT = 0.004                         # m: the unskinned game mesh sits this far out along its normals (as in the view)
 
 
@@ -182,16 +181,17 @@ def _bind_weights(pts: np.ndarray, pkg: dict, nearest_vertex) -> tuple[np.ndarra
 
 
 def _materials(opts: dict, n_pieces: int) -> tuple[list, np.ndarray]:
-    """Materials (name, linear-ish rgb 0..1) and the material index of every global piece: opts.materials = the page's
-    list, opts.piece_materials[global piece] = index into it or null; material 0 = "Fabric" for the pieces left blank."""
-    mats = [{"name": "Fabric", "color": list(DEFAULT_RGB)}]
-    for m in opts.get("materials") or []:
-        mats.append({"name": str(m.get("name") or f"Material {len(mats)}"), "color": [float(x) for x in m["color"][:3]]})
-    piece_mat = np.zeros(n_pieces, np.int32)
-    for i, mi in enumerate((opts.get("piece_materials") or [])[:n_pieces]):
-        if mi is not None and 0 <= int(mi) < len(mats) - 1:
-            piece_mat[i] = int(mi) + 1
-    return mats, piece_mat
+    """Materials (name, sRGB 0..1, roughness, and the fabric tile when one is chosen) and the material index of every
+    global piece: opts.materials = the page's list, opts.piece_materials[global piece] = index into it or null;
+    material 0 = "Fabric" for the pieces left blank. Same table as the Material tab bake (toile.bake)."""
+    from . import bake
+    return bake.material_table(opts.get("materials"), opts.get("piece_materials"), n_pieces)
+
+
+def helper_pieces(ginfo: list) -> np.ndarray:
+    """Per global piece of a GarmentSet (garment_info()): True for helper pieces (clear straps: simulated, not exported)."""
+    return np.array([bool(h) for g in ginfo for h in (g.get("piece_helper") or [False] * len(g["pieces"]))] or [False],
+                    dtype=bool)
 
 
 def gather(w, opts: dict, nearest_vertex, get_entry, get_clip, build_cached) -> tuple[dict, dict]:
@@ -256,8 +256,24 @@ def gather(w, opts: dict, nearest_vertex, get_entry, get_clip, build_cached) -> 
     # per face / per corner data before welding (the UVs stay split along the seams)
     mats, piece_mat = _materials(opts, n_pieces)
     fmat = piece_mat[pid[faces[:, 0]]].astype(np.int32)
+    fhelper = helper_pieces(ginfo)[pid[faces[:, 0]]]       # clear straps etc.: simulated, never exported
     fgid = gid[faces[:, 0]].astype(np.int32)
     cuv = (uv[faces] / 100.0).reshape(-1, 2).astype(np.float32)
+    # Material tab bake: the atlas uv of every corner through the per piece transforms (baked on the sim mesh, valid for
+    # any mesh of the same pieces); the page sends it only while it matches the materials
+    bk = opts.get("bake") or None
+    if bk:
+        from . import bake as bake_mod
+        files = bake_mod.bake_files(str(bk.get("id") or ""))
+        tr = bk.get("transforms") or []
+        if files is None or len(tr) < n_pieces:
+            meta["warnings"].append("baked textures not found or not for these pieces: tiled fabric materials instead")
+        else:
+            auv, missing = bake_mod.atlas_uv(uv[faces].astype(np.float64), pid[faces], tr)
+            if missing:
+                meta["warnings"].append(f"{missing} corners on pieces outside the bake")
+            arrays["g_cuv_atlas"] = auv.reshape(-1, 2)
+            meta["bake"] = files
     # weld the seams: both sides of every seam pair become one vertex (positions averaged), a seamless surface
     weld = None
     if opts.get("weld", True) and len(seam_pairs):
@@ -269,6 +285,22 @@ def gather(w, opts: dict, nearest_vertex, get_entry, get_clip, build_cached) -> 
         pos = _weld_mean(pos, rep, m)
         faces = rep[faces].astype(np.int32)
         weld = (rep, m)
+    # helper pieces out: their faces, then the vertices nothing uses any more (a welded seam vertex shared with a
+    # kept piece stays)
+    vkeep = None
+    if fhelper.any():
+        keep = ~fhelper
+        faces, fmat, fgid = faces[keep], fmat[keep], fgid[keep]
+        cuv = cuv.reshape(-1, corners, 2)[keep].reshape(-1, 2)
+        if "g_cuv_atlas" in arrays:
+            arrays["g_cuv_atlas"] = arrays["g_cuv_atlas"].reshape(-1, corners, 2)[keep].reshape(-1, 2)
+        vkeep = np.unique(faces)
+        remap = np.full(len(pos), -1, np.int64)
+        remap[vkeep] = np.arange(len(vkeep))
+        pos, faces = pos[vkeep], remap[faces].astype(np.int32)
+        if jidx is not None:
+            jidx, jw = np.asarray(jidx)[vkeep], np.asarray(jw)[vkeep]
+        meta["helper_faces_removed"] = int(fhelper.sum())
     if rig and jidx is None:
         jidx, jw = _bind_weights(pos, pkg, nearest_vertex)
     arrays.update({"g_pos": pos, "g_faces": faces, "g_cuv": cuv, "g_fmat": fmat, "g_gid": fgid})
@@ -295,7 +327,10 @@ def gather(w, opts: dict, nearest_vertex, get_entry, get_clip, build_cached) -> 
             if rig:
                 arrays["b_w"] = pkg["weights"].astype(np.float32)
         if opts.get("hide_body") and mesh_kind == "game" and meta.get("skinned_in_retopo") and len(sk["sk"].get("hide", [])):
-            arrays["b_hide"] = np.asarray(sk["sk"]["hide"], np.uint8)
+            from . import skin as skin_mod
+            off = opts.get("hide_margin_cm")
+            off = skin_mod.HIDE_OFFSET if off is None else float(off) / 100
+            arrays["b_hide"] = skin_mod.hide_offset(sk["sk"]["hide"], pkg["verts"], pkg["tris"], off).astype(np.uint8)
         elif opts.get("hide_body"):
             meta["warnings"].append("body kept whole: hiding it under the clothes needs the game mesh skinned (Retopo tab)")
     meta["body"] = bool(opts.get("body", True))
@@ -326,6 +361,8 @@ def gather(w, opts: dict, nearest_vertex, get_entry, get_clip, build_cached) -> 
                 frames = np.stack([fr + _vertex_normals(fr, lt) * GAME_LIFT for fr in frames])
             if weld is not None:
                 frames = _weld_mean(frames, *weld)
+            if vkeep is not None:
+                frames = frames[:, vkeep]
             arrays["g_frames"] = frames.astype(np.float32)
             mats_clip = mats_clip[:F]
         arrays["a_skin"] = np.asarray(mats_clip, np.float32)

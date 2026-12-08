@@ -1,0 +1,44 @@
+{
+ "presets": [
+  "shirt"
+ ],
+ "params": {},
+ "bodies": {
+  "3d74280b": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "shirt",
+     "hem_cm": 94.55,
+     "top_cm": 142.35,
+     "strain_p95_pct": 5.94,
+     "ease": {
+      "bust": 9.72,
+      "underbust": 22.51,
+      "waist": 29.98,
+      "high_hip": 17.0
+     }
+    }
+   ]
+  },
+  "db454a70": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "shirt",
+     "hem_cm": 96.8,
+     "top_cm": 143.71,
+     "strain_p95_pct": 6.56,
+     "ease": {
+      "bust": 9.68,
+      "underbust": 26.0,
+      "waist": 33.73,
+      "high_hip": 19.57
+     }
+    }
+   ]
+  }
+ }
+}

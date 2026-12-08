@@ -1,0 +1,44 @@
+{
+ "presets": [
+  "blouse"
+ ],
+ "params": {},
+ "bodies": {
+  "3d74280b": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "blouse",
+     "hem_cm": 94.59,
+     "top_cm": 147.91,
+     "strain_p95_pct": 7.43,
+     "ease": {
+      "bust": 8.35,
+      "underbust": 21.3,
+      "waist": 29.2,
+      "high_hip": 16.44
+     }
+    }
+   ]
+  },
+  "db454a70": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "blouse",
+     "hem_cm": 97.07,
+     "top_cm": 149.5,
+     "strain_p95_pct": 7.5,
+     "ease": {
+      "bust": 7.61,
+      "underbust": 23.96,
+      "waist": 32.05,
+      "high_hip": 17.81
+     }
+    }
+   ]
+  }
+ }
+}

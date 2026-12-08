@@ -49,6 +49,8 @@ pub struct GarmentData {
     pub color: [f32; 3],
     /// optional colour per piece (index = piece; alpha 0 = `color`)
     pub piece_colors: Vec<[f32; 4]>,
+    /// helper pieces (`SPiece::helper`: simulated, not exported), per piece
+    pub piece_helper: Vec<bool>,
     /// timing breakdown of the build (diagnostics)
     pub build_profile: String,
     pub warnings: Vec<String>,
@@ -188,6 +190,7 @@ pub fn build_garment_with(pattern: &SGarment, opt: &BuildOptions) -> Result<Garm
         fabric,
         color: pat.color,
         piece_colors: pat.pieces.iter().map(|p| p.color).collect(),
+        piece_helper: pat.pieces.iter().map(|p| p.helper).collect(),
         build_profile: String::new(),
         warnings: vec![],
         pos: vec![],
@@ -501,6 +504,7 @@ pub fn garment_from_quads(q: &crate::QuadGarment, src: &GarmentData, pos: Vec<Ve
         fabric: src.fabric.clone(),
         color: src.color,
         piece_colors: src.piece_colors.clone(),
+        piece_helper: src.piece_helper.clone(),
         build_profile: String::new(),
         warnings: vec![],
         pos,

@@ -393,10 +393,23 @@ fn params_from(d: Option<HashMap<String, f32>>) -> BTreeMap<String, f32> {
     d.unwrap_or_default().into_iter().collect()
 }
 
-/// Garment presets: [{id, label, slot, body (None = any figure), fabric}].
+/// Garment presets: [{id, label, slot, body (None = any figure), fabric}]; the code presets, then the data garments.
 #[pyfunction]
 fn presets<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-    to_py(py, &tailor_pattern::PRESETS)
+    to_py(py, &tailor_pattern::all_presets())
+}
+
+/// Register (or replace) a data garment from its JSON (tailor_pattern::spec); returns its id. ValueError with the
+/// located problem (json, expression, piece / seam reference) when it does not check.
+#[pyfunction]
+fn register_spec(json: &str) -> PyResult<String> {
+    tailor_pattern::spec::register(json).map_err(verr)
+}
+
+/// Remove a data garment; False if it was not registered.
+#[pyfunction]
+fn unregister_spec(id: &str) -> bool {
+    tailor_pattern::spec::unregister(id)
 }
 
 /// Parameter schema of a preset: [{name, label, min, max, step, default, unit, advanced}].
@@ -741,6 +754,7 @@ impl PyGarmentSet {
             v.push(serde_json::json!({
                 "id": g.id, "name": g.name, "slot": g.slot, "color": g.color, "vertex_offset": vo, "vertex_count": g.pos.len(),
                 "tri_offset": to, "tri_count": g.tris.len() / 3, "piece_offset": po, "pieces": g.piece_names, "piece_colors": g.piece_colors,
+                "piece_helper": g.piece_helper,
             }));
             vo += g.pos.len();
             to += g.tris.len() / 3;
@@ -1207,6 +1221,8 @@ fn tailor_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(presets, m)?)?;
     m.add_function(wrap_pyfunction!(param_schema, m)?)?;
     m.add_function(wrap_pyfunction!(default_params, m)?)?;
+    m.add_function(wrap_pyfunction!(register_spec, m)?)?;
+    m.add_function(wrap_pyfunction!(unregister_spec, m)?)?;
     m.add_function(wrap_pyfunction!(make_pattern, m)?)?;
     m.add_function(wrap_pyfunction!(fit_params, m)?)?;
     m.add_function(wrap_pyfunction!(frame_from_measure, m)?)?;

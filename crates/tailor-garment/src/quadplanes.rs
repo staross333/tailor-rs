@@ -26,6 +26,9 @@ const SNAP_JUNCTION: f32 = 1.5; // cm: label corners this close to an edge junct
 const NODE_MERGE: f32 = 0.3;
 const DIRS: [Vec2; 4] = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(-1.0, 0.0), Vec2::new(0.0, -1.0)];
 const RAD2DEG: f32 = 57.29578;
+const SLIT_LEG: f32 = 1.5; // cm of each dart leg that gives its direction at the tip
+const SLIT_TURN_COS: f32 = -0.5; // a dart tip turns back by more than 120 degrees
+const SLIT_CHORD_COS: f32 = 0.966; // a dart tip chords with a reflex corner within 15 degrees of its line
 
 #[inline]
 fn f(x: f32) -> f64 {
@@ -553,6 +556,38 @@ fn is_symmetric(o: &Outline) -> bool {
     true
 }
 
+/// Dart tips ("slits"): outline nodes where the outline turns back on itself to the right (concave) by more than
+/// `SLIT_TURN_COS`. The direction labels of the two legs are opposite (or, for a slanted dart, anything), so the label
+/// rule never sees them as reflex corners and the notch ended up inside one patch, folded. Each tip becomes a reflex
+/// node whose cut direction is the dart's line continued into the piece: `(node, unit direction)`.
+fn find_slit_tips(l: &mut Layout) -> Vec<(usize, Vec2)> {
+    let mut out: Vec<(usize, Vec2)> = Vec::new();
+    for i in 0..l.nodes.len() {
+        if !l.nodes[i].on_outline {
+            continue;
+        }
+        let a = l.nodes[i].arc;
+        let tip = l.o.at(a);
+        let din = (tip - l.o.at(a - SLIT_LEG)).normalize_or_zero();
+        let dout = (l.o.at(a + SLIT_LEG) - tip).normalize_or_zero();
+        if cross(din, dout) >= 0.0 || dot2(din, dout) > SLIT_TURN_COS {
+            continue;
+        }
+        let dir = (din - dout).normalize_or_zero();
+        if dir == Vec2::ZERO {
+            continue;
+        }
+        // the nearest grain direction, for the chords with facing reflex corners
+        let ax = (0..4).max_by(|&x, &y| cmp(dot2(DIRS[x], dir), dot2(DIRS[y], dir))).unwrap() as i32;
+        let n = &mut l.nodes[i];
+        n.reflex = true;
+        n.lin = ax;
+        n.lout = (ax + 2) % 4;
+        out.push((i, dir));
+    }
+    out
+}
+
 fn run_len(o: &Outline, runs: &[(f32, i32)], r: usize) -> f32 {
     let d = o.fwd(runs[r].0, runs[(r + 1) % runs.len()].0);
     if d > 0.0 {
@@ -648,6 +683,7 @@ fn make_layout(l: &mut Layout) {
             l.nodes[id].lout = lout;
         }
     }
+    let slits = find_slit_tips(l);
 
     // ---- fold lines reaching the outline at both ends: forced cuts
     let folds = l.folds.clone();
@@ -693,6 +729,11 @@ fn make_layout(l: &mut Layout) {
                 if !facing || hit.t < t2 - 1.0 {
                     continue;
                 }
+                // a dart tip only chords along its own line (its axis candidate is just the nearest grain direction)
+                let off_line = |n: usize, w: Vec2| slits.iter().any(|s| s.0 == n && dot2(s.1, w.normalize()) < SLIT_CHORD_COS);
+                if off_line(r, v) || off_line(r2, -v) {
+                    continue;
+                }
                 let (lo, hi) = (r.min(r2), r.max(r2));
                 if !chords.iter().any(|c| c.0 == lo && c.1 == hi) {
                     chords.push((lo, hi, mag2(v)));
@@ -712,6 +753,22 @@ fn make_layout(l: &mut Layout) {
         l.cuts.push(Cut { a: c.0, b: c.1, mids: vec![] });
         used.insert(c.0);
         used.insert(c.1);
+    }
+    // dart tips left over: a forced cut continuing the dart's line into the piece (an axis cut would leave a > 180
+    // degree corner on one side of the tip, the patch folds there)
+    for &(n, dir) in &slits {
+        if used.contains(&n) {
+            continue;
+        }
+        used.insert(n);
+        let hit = cast(l, n, dir);
+        if hit.t < 0.5 || hit.t == f32::MAX {
+            continue;
+        }
+        let end = if hit.cut < 0 { add_outline_node(l, hit.arc) } else { add_cut_node(l, hit.cut as usize, hit.param) };
+        if end != n {
+            l.cuts.push(Cut { a: n, b: end, mids: vec![] });
+        }
     }
     // rays: in mirror pairs (cast against the same cuts) so a symmetric piece gets a symmetric layout;
     // order by height then distance from the piece centre (the same for a mirrored piece)

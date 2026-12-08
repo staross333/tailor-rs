@@ -4,10 +4,11 @@ use crate::frame::BodyFrame;
 use crate::generators as gen;
 use crate::model::SGarment;
 use crate::params::*;
-use serde::Serialize;
+use crate::spec::{self, SpecParams};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Slot {
     Top,
@@ -16,7 +17,7 @@ pub enum Slot {
 }
 
 /// Figure a garment is drafted for (Unity `BodyKind`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BodyKind {
     Female,
@@ -63,8 +64,14 @@ pub const PRESETS: &[PresetInfo] = &[
     PresetInfo { id: "socks", label: "Socks", slot: Slot::Feet, body: None, fabric: "knit" },
 ];
 
+/// A code preset or a registered data garment (`spec`).
 pub fn preset(id: &str) -> Option<&'static PresetInfo> {
-    PRESETS.iter().find(|p| p.id == id)
+    PRESETS.iter().find(|p| p.id == id).or_else(|| spec::get(id).map(|s| &s.info))
+}
+
+/// The code presets followed by the registered data garments.
+pub fn all_presets() -> Vec<PresetInfo> {
+    PRESETS.iter().cloned().chain(spec::all().into_iter().map(|s| s.info.clone())).collect()
 }
 
 /// (name, label, min, max, unit, step, advanced). The non-advanced rows are the Unity UI sliders (ranges verbatim,
@@ -146,7 +153,7 @@ fn rows(id: &str) -> &'static [Row] {
 }
 
 /// Typed parameter object of a preset.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum AnyParams {
     Shirt(ShirtParams),
     Blouse(BlouseParams),
@@ -155,6 +162,8 @@ pub enum AnyParams {
     Skirt(SkirtParams),
     Pleated(PleatedParams),
     Socks(SockParams),
+    /// a data garment (`spec`)
+    Spec(SpecParams),
 }
 
 impl AnyParams {
@@ -167,7 +176,10 @@ impl AnyParams {
             "skirt" => AnyParams::Skirt(Default::default()),
             "pleated" => AnyParams::Pleated(Default::default()),
             "socks" => AnyParams::Socks(Default::default()),
-            _ => return None,
+            _ => {
+                let s = spec::get(id)?;
+                AnyParams::Spec(SpecParams { spec: s, vals: s.defaults() })
+            }
         })
     }
 
@@ -180,6 +192,7 @@ impl AnyParams {
             AnyParams::Skirt(p) => p.set(k, v),
             AnyParams::Pleated(p) => p.set(k, v),
             AnyParams::Socks(p) => p.set(k, v),
+            AnyParams::Spec(p) => p.set(k, v),
         }
     }
 
@@ -192,6 +205,7 @@ impl AnyParams {
             AnyParams::Skirt(p) => p.get(k),
             AnyParams::Pleated(p) => p.get(k),
             AnyParams::Socks(p) => p.get(k),
+            AnyParams::Spec(p) => p.get(k),
         }
     }
 
@@ -204,6 +218,7 @@ impl AnyParams {
             AnyParams::Skirt(p) => p.to_pairs(),
             AnyParams::Pleated(p) => p.to_pairs(),
             AnyParams::Socks(p) => p.to_pairs(),
+            AnyParams::Spec(p) => p.to_pairs(),
         }
     }
 
@@ -211,8 +226,8 @@ impl AnyParams {
         self.pairs().into_iter().map(|(k, v)| (k.to_string(), v)).collect()
     }
 
-    pub fn generate(&self, f: &BodyFrame) -> SGarment {
-        match self {
+    pub fn generate(&self, f: &BodyFrame) -> Result<SGarment, String> {
+        Ok(match self {
             AnyParams::Shirt(p) => gen::shirt(p, f),
             AnyParams::Blouse(p) => gen::blouse(p, f),
             AnyParams::MensShirt(p) => gen::mens_shirt(p, f),
@@ -220,7 +235,8 @@ impl AnyParams {
             AnyParams::Skirt(p) => gen::skirt(p),
             AnyParams::Pleated(p) => gen::pleated(p),
             AnyParams::Socks(p) => gen::socks(p),
-        }
+            AnyParams::Spec(p) => p.spec.generate(&p.vals, f)?,
+        })
     }
 }
 
@@ -241,13 +257,16 @@ pub fn default_params(id: &str) -> Option<BTreeMap<String, f32>> {
 
 /// Generate the garment of preset `id` (mirrored pieces are synced).
 pub fn generate(id: &str, overrides: &BTreeMap<String, f32>, frame: &BodyFrame) -> Result<SGarment, String> {
-    let mut g = params_with(id, overrides)?.generate(frame);
+    let mut g = params_with(id, overrides)?.generate(frame)?;
     g.sync_mirrors();
     Ok(g)
 }
 
 /// Parameter schema (name, label, min, max, step, default, unit) in UI order.
 pub fn schema(id: &str) -> Option<Vec<ParamDef>> {
+    if let Some(s) = spec::get(id) {
+        return Some(s.params.clone());
+    }
     let defaults = AnyParams::defaults(id)?;
     Some(
         rows(id)

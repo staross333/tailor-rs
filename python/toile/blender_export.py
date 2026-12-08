@@ -6,7 +6,8 @@ Without one, the body and rig are rebuilt from the package as below.
 
 Builds the dressed character from the arrays gathered by `toile.export.gather` and saves it:
 - one mesh object per garment (quads or triangles), seams welded (one vertex per seam pair, UVs split along the
-  seams), pattern UVs (1 UV unit = 1 m of fabric), a material per colour;
+  seams), pattern UVs (1 UV unit = 1 m of fabric), a material per page material (its colour and fabric tile repeated
+  over the pattern UVs); with a Material tab bake, an "Atlas" UV map (active) and one baked material instead;
 - the body (minus the triangles hidden under the clothes, when asked);
 - an armature from the bind matrices, vertex groups from the skin weights, Armature modifiers;
 - an action from the clip's skinning matrices; the recorded cloth as absolute shape keys (eval_time follows the frames).
@@ -42,6 +43,69 @@ def make_material(name, srgb, roughness=0.8):
         bsdf.inputs["Roughness"].default_value = roughness
     m.diffuse_color = lin                               # viewport (solid mode) colour
     return m
+
+
+def packed_image(path, non_color):
+    img = bpy.data.images.load(path, check_existing=True)
+    if non_color:
+        img.colorspace_settings.name = "Non-Color"
+    if not img.packed_file:
+        img.pack()                                      # inside the .blend: no link back to Documents/Toile
+    return img
+
+
+def fabric_material(m):
+    """A page material: its colour, and with a fabric its tile (shade x colour x gain) repeated over UVMap (pattern
+    metres, tile_m per repeat) with the fabric's normal map (same nodes as blender_bake.py)."""
+    mat = make_material(m["name"], m["color"], m.get("roughness", 0.8))
+    if not m.get("fabric"):
+        return mat
+    nt = mat.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+    uvn = nt.nodes.new("ShaderNodeUVMap")
+    uvn.uv_map = "UVMap"
+    mp = nt.nodes.new("ShaderNodeMapping")
+    s = 1.0 / m["tile_m"]
+    mp.inputs["Scale"].default_value = (s, s, 1.0)
+    nt.links.new(uvn.outputs["UV"], mp.inputs["Vector"])
+    tc = nt.nodes.new("ShaderNodeTexImage")
+    tc.image = packed_image(m["color_tile"], False)
+    nt.links.new(mp.outputs["Vector"], tc.inputs["Vector"])
+    mul = nt.nodes.new("ShaderNodeVectorMath")
+    mul.operation = "MULTIPLY"
+    mul.inputs[1].default_value = [c * m["gain"] for c in srgb_to_linear(m["color"])]
+    nt.links.new(tc.outputs["Color"], mul.inputs[0])
+    nt.links.new(mul.outputs["Vector"], bsdf.inputs["Base Color"])
+    tn = nt.nodes.new("ShaderNodeTexImage")
+    tn.image = packed_image(m["normal_tile"], True)
+    nt.links.new(mp.outputs["Vector"], tn.inputs["Vector"])
+    nm = nt.nodes.new("ShaderNodeNormalMap")
+    nm.uv_map = "UVMap"
+    nt.links.new(tn.outputs["Color"], nm.inputs["Color"])
+    nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+    return mat
+
+
+def baked_material(files):
+    """The Material tab bake: colour, normal and roughness atlases on the "Atlas" UV map (one material, all garments)."""
+    mat = bpy.data.materials.new("Cloth (baked)")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+    uvn = nt.nodes.new("ShaderNodeUVMap")
+    uvn.uv_map = "Atlas"
+    tex = {}
+    for kind in ("color", "normal", "rough"):
+        t = tex[kind] = nt.nodes.new("ShaderNodeTexImage")
+        t.image = packed_image(files[kind], kind != "color")
+        nt.links.new(uvn.outputs["UV"], t.inputs["Vector"])
+    nt.links.new(tex["color"].outputs["Color"], bsdf.inputs["Base Color"])
+    nt.links.new(tex["rough"].outputs["Color"], bsdf.inputs["Roughness"])
+    nm = nt.nodes.new("ShaderNodeNormalMap")
+    nm.uv_map = "Atlas"
+    nt.links.new(tex["normal"].outputs["Color"], nm.inputs["Color"])
+    nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+    return mat
 
 
 def make_mesh(name, verts, faces, coll):
@@ -283,7 +347,14 @@ def main():
     fmat, fgid = get("g_fmat"), get("g_gid")
     jidx, jw = get("g_jidx"), get("g_jw")
     frames = get("g_frames")
-    mats = [make_material(m["name"], m["color"]) for m in meta["materials"]]
+    auv = get("g_cuv_atlas")
+    baked = meta.get("bake") and auv is not None
+    if baked:
+        auv = auv.reshape(len(faces), faces.shape[1], 2)
+        mats = [baked_material(meta["bake"])]
+        fmat = np.zeros_like(fmat)
+    else:
+        mats = [fabric_material(m) for m in meta["materials"]]
     for gi, g in enumerate(meta["garments"]):
         sel = np.nonzero(fgid == gi)[0]
         if not len(sel):
@@ -296,6 +367,11 @@ def main():
         me = ob.data
         layer = me.uv_layers.new(name="UVMap")
         layer.data.foreach_set("uv", cuv[sel].astype(np.float32).ravel())
+        if baked:                                        # the atlas: the UV map a game engine uses
+            al = me.uv_layers.new(name="Atlas")
+            al.data.foreach_set("uv", auv[sel].astype(np.float32).ravel())
+            me.uv_layers.active = al
+            al.active_render = True
         gm = np.unique(fmat[sel])
         for mi in gm:
             me.materials.append(mats[int(mi)])

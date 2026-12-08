@@ -1,0 +1,42 @@
+{
+ "presets": [
+  "skirt"
+ ],
+ "params": {},
+ "bodies": {
+  "3d74280b": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "skirt",
+     "hem_cm": 35.85,
+     "top_cm": 109.39,
+     "strain_p95_pct": 6.99,
+     "ease": {
+      "waist": 5.86,
+      "high_hip": 4.87,
+      "hip": 5.52
+     }
+    }
+   ]
+  },
+  "db454a70": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "skirt",
+     "hem_cm": 38.57,
+     "top_cm": 111.09,
+     "strain_p95_pct": 6.96,
+     "ease": {
+      "waist": 5.03,
+      "high_hip": 4.23,
+      "hip": 5.1
+     }
+    }
+   ]
+  }
+ }
+}

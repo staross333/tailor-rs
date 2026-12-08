@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Toile agent view</title>
+<!-- One image for an agent (scripts/garment.py shot): 3D front / side / back of a draped try + its flat pattern.
+     /agent.html?t=<token from POST /api/agent/try with view=true>&views=front,side,back,pattern&h=560&strain=0 -->
+<style>
+  html, body { margin: 0; background: #fff; font: 12px system-ui, sans-serif; overflow: hidden; }
+  #row { display: flex; }
+  .pane { position: relative; border-right: 1px solid #ddd; }
+  .pane span { position: absolute; left: 6px; top: 4px; color: #555; }
+  #err { color: #b00; padding: 8px; white-space: pre-wrap; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "/vendor/three/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="row"></div>
+<div id="err"></div>
+<script type="module" src="agent.js"></script>
+</body>
+</html>

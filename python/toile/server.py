@@ -22,6 +22,10 @@ Routes
     GET/POST /api/blender                          Blender used for the export (found / saved path), default folder
     POST /api/export/reveal, /api/export/open       show an exported .blend in the file browser / open it in Blender
     (the export itself is the `export` command of /ws/sim: toile.export + blender_export.py)
+    GET /api/fabrics, /api/fabric/{id}/{color|normal}.png   Material tab fabric tiles (toile.fabric)
+    POST /api/bake                                  {uv, tris, pid, materials, piece_materials, size} -> atlas bake by
+                                                    Blender (toile.bake + blender_bake.py): {id, size, transforms}
+    GET /api/bake/{id}/{color|normal|rough}.png     the baked atlas
 
 Binary body layout (all little-endian), GET /api/body/{job_id}:
     uint32  header_len
@@ -45,6 +49,8 @@ import json
 import os
 import platform
 import struct
+import subprocess
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -52,7 +58,8 @@ from collections import OrderedDict
 from typing import Optional
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -62,10 +69,21 @@ import tailor_rs
 from . import debug as debug_mod
 from . import projects
 from . import soma_io
+from . import specs
 
 WEB_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "web"))
 
 app = FastAPI(title="Toile")
+
+
+@app.middleware("http")
+async def _sync_specs(request: Request, call_next):
+    """Data garments (data/garments/*.json) are live: (re)registered before any API request; a change drops the
+    cached builds (same request, other garment)."""
+    if request.url.path.startswith("/api/") and specs.sync():
+        with _build_lock:
+            _build_cache.clear()
+    return await call_next(request)
 
 # ------------------------------------------------------------------------------------------------ caches
 _lock = threading.RLock()
@@ -456,7 +474,7 @@ def _frame_for(job: Optional[str], frame: Optional[dict], figure: str = "female"
 
 @app.get("/api/presets")
 def presets():
-    return {"presets": tailor_rs.presets()}
+    return {"presets": tailor_rs.presets(), "spec_errors": dict(specs.errors)}
 
 
 @app.get("/api/schema/{preset}")
@@ -464,7 +482,8 @@ def schema(preset: str):
     try:
         return {"preset": preset, "params": tailor_rs.param_schema(preset), "defaults": tailor_rs.default_params(preset)}
     except ValueError as e:
-        raise HTTPException(404, str(e))
+        err = specs.error_for(preset)
+        raise HTTPException(404, str(e) + (f" ({preset}.json does not load: {err})" if err else ""))
 
 
 @app.post("/api/pattern")
@@ -480,7 +499,8 @@ def pattern(req: PatternReq):
             params = fit["params"]
         res = json.loads(tailor_rs.make_pattern(req.preset, params, frame, _edits_json(req.edits)))
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        err = specs.error_for(req.preset)
+        raise HTTPException(400, str(e) + (f" ({req.preset}.json does not load: {err})" if err else ""))
     res["fit"] = fit
     res["job"] = req.job
     return res
@@ -1172,7 +1192,9 @@ class SimWorker(threading.Thread):
         rt = rt_mod.build(gs, retopo_spacing)
         mats = get_clip(self.job, r["clip"], r["in_place"])["mats"]
         ent = get_entry(self.job)
-        sk = skin_mod.skin_retopo(rt, r["x0"], r["frames"], mats, ent["pkg"], nearest_vertex, ent["sdf8"], ent["body"])
+        from .export import helper_pieces
+        sk = skin_mod.skin_retopo(rt, r["x0"], r["frames"], mats, ent["pkg"], nearest_vertex, ent["sdf8"], ent["body"],
+                                  helper_pieces(gs.garment_info()))
         self.skin = {"rt": rt, "sk": sk, "rec": r, "retopo_spacing": retopo_spacing}
         token = _store_blob("skin", None)
         extra = {"token": token, "clip": r["clip"], "in_place": r["in_place"], "fps": r["fps"],
@@ -1495,8 +1517,61 @@ def export_open(req: FilePath):
     return {"ok": True}
 
 
+# ------------------------------------------------------------------------------------------------ Material tab: fabrics, bake
+_PNG_CACHE = {"Cache-Control": "max-age=86400"}
+
+
+@app.get("/api/fabrics")
+def fabrics_list():
+    from . import fabric
+    return {"fabrics": fabric.info(), "version": fabric.VERSION}
+
+
+@app.get("/api/fabric/{fid}/{kind}.png")
+def fabric_png(fid: str, kind: str):
+    from . import fabric
+    if fid not in fabric.FABRICS or kind not in ("color", "normal"):
+        raise HTTPException(404, "unknown fabric texture")
+    return Response(fabric.png_bytes(fid, kind), media_type="image/png", headers=_PNG_CACHE)
+
+
+@app.post("/api/bake")
+async def bake_post(request: Request):
+    """{uv, tris, pid, materials, piece_materials, size} -> {id, size, transforms, ...} once Blender has baked. The body
+    (~0.5 MB of numbers) is parsed as plain JSON: validating it as a model takes seconds."""
+    from . import bake as bake_mod
+    from . import export as ex
+    try:
+        req = json.loads(await request.body())
+    except ValueError:
+        raise HTTPException(400, "bad JSON")
+    blender = ex.find_blender()["path"]
+    if not blender:
+        raise HTTPException(400, "Blender not found: set its path in the Export tab")
+    try:
+        return await run_in_threadpool(bake_mod.bake, blender, req)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        raise HTTPException(500, str(e))
+
+
+@app.get("/api/bake/{bid}/{kind}.png")
+def bake_png(bid: str, kind: str):
+    from . import bake as bake_mod
+    files = bake_mod.bake_files(bid)
+    if not files or kind not in files or not os.path.isfile(files[kind]):
+        raise HTTPException(404, "no such bake")
+    return FileResponse(files[kind], media_type="image/png", headers=_PNG_CACHE)
+
+
 # ------------------------------------------------------------------------------------------------ debug API (curl)
 debug_mod.install(app, _workers, __name__)
+
+# ------------------------------------------------------------------------------------------------ agent API (scripts/garment.py)
+from . import agent as agent_mod  # noqa: E402
+
+agent_mod.install(app, sys.modules[__name__])
 
 
 @app.get("/")

@@ -86,6 +86,7 @@ function buttons() {
     if (!r || r.clip !== want || r.inPlace !== ip) hint = `baked cloth needs a recording of ${want}${ip ? ' (in place)' : ''} (Animate tab)`;
     else hint = `${r.frames} recorded frames`;
   } else if (game && body && $('ex-hide').checked && !E.ctx.skinned()) hint = 'body kept whole until the game mesh is skinned (Retopo tab)';
+  if (!hint && E.ctx.request()) hint = E.ctx.materials().bake ? 'cloth textures: the baked atlas (Material tab)' : 'cloth textures: tiled fabrics (not baked)';
   $('ex-info').textContent = hint;
 }
 
@@ -114,7 +115,7 @@ function doExport() {
   const rig = $('ex-rig').checked, clip = rig ? $('ex-clip').value : '';
   simcmd({
     cmd: 'export', path: $('ex-path').value.trim(), mesh: $('ex-mesh').value, retopo_spacing: +$('rt-sp').value,
-    body: $('ex-body').checked, hide_body: $('ex-hide').checked, base: $('ex-base').checked, keep_lods: $('ex-lods').checked, rig, clip, in_place: $('ex-inplace').checked,
+    body: $('ex-body').checked, hide_body: $('ex-hide').checked, hide_margin_cm: +$('rt-hidem').value, base: $('ex-base').checked, keep_lods: $('ex-lods').checked, rig, clip, in_place: $('ex-inplace').checked,
     baked: !!clip && $('ex-cloth').value === 'baked', ...E.ctx.materials(),
   });
   // no answer at all = the server is older than the page
