@@ -1,0 +1,40 @@
+{
+ "presets": [
+  "sportbra"
+ ],
+ "params": {},
+ "bodies": {
+  "3d74280b": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "sportbra",
+     "hem_cm": 111.8,
+     "top_cm": 140.06,
+     "strain_p95_pct": 18.18,
+     "ease": {
+      "bust": 1.69,
+      "underbust": 2.57
+     }
+    }
+   ]
+  },
+  "db454a70": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "sportbra",
+     "hem_cm": 112.49,
+     "top_cm": 142.12,
+     "strain_p95_pct": 22.14,
+     "ease": {
+      "bust": 4.53,
+      "underbust": 7.54
+     }
+    }
+   ]
+  }
+ }
+}

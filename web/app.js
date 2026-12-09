@@ -859,7 +859,7 @@ document.addEventListener('tailor:restpose', () => { A.playing = false; $('play'
 Retopo.init({
   THREE, scene, request: () => Garments.request(), patternView: () => Garments.patternView(),
   cloth: () => ({ mesh: garmentMesh, wire: garmentWire, seams: garmentSeams, group: garmentGroup }),
-  // normals follow the shown cloth: the retopo mesh sits 4 mm outside it
+  // normals follow the shown cloth: the retopo wireframe sits 4 mm outside it (the patches replace it, not lifted)
   positions: () => (garmentMesh ? garmentMesh.geometry.attributes.position.array : null),
   bodyMesh: () => S.bodyMesh,                       // the skin's hide mask removes its triangles under the clothes
   pieceColors: () => (garmentData ? pieceColorTable(garmentData) : []),   // Material / Export views colour the game mesh

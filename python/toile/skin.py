@@ -22,11 +22,20 @@ MAX_INFLUENCES = 4
 TOUCH = 0.015           # m from the body (rest SDF): the game vertex copies the weights of the body under it
 LOOSE = 0.04            # m: from here on the weights are only interpolated over the cloth (harmonic) from the touching part
 DIFFUSE_PASSES = 300    # Jacobi passes of that interpolation
-PUSH = 0.008            # m: the bind game mesh is pushed out to at least this far from the body (skin offset)
+PUSH = 0.004            # m: the bind game mesh is pushed out to at least this far from the body (skin offset): just
+                        # outside the simulated cloth (thickness + collision margin, 3.5 mm on the 8 mm SDF). 8 mm made
+                        # tight knits stand off the skin; the hide mask, not the offset, keeps the body from showing
+                        # through (same poke-through over shown skin at 8, 5 and 4 mm on a walk, all of it swinging arms)
 HIDE_RAY = 0.15         # m: a body vertex is covered if the ray along its normal hits the game mesh within this
 HIDE_RAY_LEG = 0.35     # m: ... for the legs (an inner thigh sees a long skirt beyond the other leg)
 HIDE_COVER = 0.03       # m: ... or the game mesh passes this close outside it (grazing rays at the folds)
 HIDE_SAME = 0.045       # m: the body under that cloth point within this of the body vertex (or the same limb for rays)
+HIDE_EDGE_LAT = 0.005   # m: ... but a point on an opening (hem, waistband top) covers only the body within this of
+                        # its normal line: the skin beyond a hem is not covered (a 4 cm bare midriff stays shown)
+HIDE_HOLE = 12          # body vertices: shown islands up to this size inside the hidden part are closed (pinholes)
+HIDE_OPEN_STEP = 0.005  # m: the openings of the cloth sampled this often (`opening_skin`) ...
+HIDE_OPEN_NEAR = 0.03   # m: ... and the body vertex nearest to a sample within this always shown (a flared hem far
+                        # from the legs marks nothing)
 HIDE_OFFSET = -0.015    # m: default cut offset from the cloth cover: < 0 keeps that much skin along the openings (neck,
                         # sleeve ends, hems), > 0 cuts further (a coarse collar dipping into the neck); "Cut margin" slider
 HIDE_EVERY = 10         # clip frames: covered in every sampled frame of the clip
@@ -174,6 +183,77 @@ def _ring(mask: np.ndarray, edges: np.ndarray, grow: bool) -> np.ndarray:
     return m
 
 
+def _fill_small_holes(hidden: np.ndarray, edges: np.ndarray, max_verts: int = 12) -> np.ndarray:
+    """Hide the shown islands of at most max_verts body vertices inside the hidden part (pinholes where the rays slip
+    between game triangles). A bare strip between two garments (a midriff) is one big island: kept, whatever its width."""
+    n = len(hidden)
+    free = ~hidden
+    e = edges[free[edges[:, 0]] & free[edges[:, 1]]]
+    lab = np.arange(n + 1)
+    while True:                                          # connected components: min-label propagation + pointer jumping
+        m = np.minimum(lab[e[:, 0]], lab[e[:, 1]])
+        new = lab.copy()
+        np.minimum.at(new, e[:, 0], m)
+        np.minimum.at(new, e[:, 1], m)
+        new = new[new]
+        if np.array_equal(new, lab):
+            break
+        lab = new
+    lab = lab[:n]
+    size = np.bincount(lab[free], minlength=n)
+    return hidden | (free & (size[lab] <= max_verts))
+
+
+def _open_edges(game_tris: np.ndarray, seams: np.ndarray | None, mcount: int):
+    """The openings of the garment (a hem, a neckline, a waistband top): boundary edges of the game mesh that are not
+    sewn (seam_pairs). -> (bool per game vertex, (E, 2) open edges)."""
+    e = np.sort(np.concatenate([game_tris[:, [0, 1]], game_tris[:, [1, 2]], game_tris[:, [0, 2]]]), 1)
+    u, cnt = np.unique(e, axis=0, return_counts=True)
+    b = u[cnt == 1]
+    edge_v = np.zeros(mcount, bool)
+    edge_v[b.ravel()] = True
+    if seams is not None and len(seams):
+        edge_v[np.asarray(seams, np.int64).ravel()] = False
+    return edge_v, b[edge_v[b[:, 0]] & edge_v[b[:, 1]]]
+
+
+def open_edge_points(game_tris: np.ndarray, seams: np.ndarray | None, mcount: int) -> np.ndarray:
+    """Per cloth point of `body_hide_mask` (game vertices, then triangle centroids): on an opening of the garment."""
+    edge_v, _ = _open_edges(game_tris, seams, mcount)
+    return np.concatenate([edge_v, edge_v[game_tris].any(1)])
+
+
+def opening_skin(bind: np.ndarray, game_tris: np.ndarray, seams: np.ndarray | None, verts: np.ndarray,
+                 nearest_vertex, garment: np.ndarray | None = None, normals: np.ndarray | None = None) -> np.ndarray:
+    """Body vertices right under the openings of the garment in the bind (the opening edges sampled every HIDE_OPEN_STEP,
+    those within HIDE_OPEN_NEAR of the body): always shown, the border the cut margin keeps skin from. Without them a
+    bare strip narrower than a few body edges (a midriff between a bra band and a waistband that nearly touch at the
+    sides) is covered from both sides, or broken into pinholes, and hidden whole. garment (per game vertex) + normals
+    (rest body): an opening under another garment (a skirt waistband under a shirt) is skipped, the ray along the body
+    normal hitting that garment within HIDE_RAY."""
+    _, oe = _open_edges(game_tris, seams, len(bind))
+    if not len(oe):
+        return np.zeros(0, np.int64)
+    a, b = bind[oe[:, 0]], bind[oe[:, 1]]
+    k = np.maximum(np.ceil(np.linalg.norm(b - a, axis=1) / HIDE_OPEN_STEP).astype(np.int64), 1)
+    t = np.concatenate([np.arange(n) / n for n in k])
+    e = np.repeat(np.arange(len(oe)), k)
+    pts = (a[e] + (b[e] - a[e]) * t[:, None]).astype(np.float32)
+    nv = np.asarray(nearest_vertex(pts, verts.astype(np.float32)), np.int64)
+    ok = np.linalg.norm(verts[nv] - pts, axis=1) < HIDE_OPEN_NEAR
+    if garment is not None and normals is not None and len(np.unique(garment)) > 1:
+        g_s = garment[oe[e, 0]]
+        tri_g = garment[game_tris[:, 0]]
+        for g in np.unique(g_s):
+            s = np.where(ok & (g_s == g))[0]
+            other = game_tris[tri_g != g]
+            if len(s) and len(other):
+                o = verts[nv[s]].astype(np.float32)
+                t, _ = _ray_hits(o + normals[nv[s]] * 1e-3, normals[nv[s]], bind, other, HIDE_RAY)
+                ok[s[np.isfinite(t)]] = False
+    return np.unique(nv[ok])
+
+
 def body_edges(tris: np.ndarray) -> np.ndarray:
     tris = tris.astype(np.int64)
     return np.unique(np.sort(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [0, 2]]]), 1), axis=0)
@@ -238,14 +318,20 @@ def hide_variants(skinned: np.ndarray, Y: np.ndarray, dev: np.ndarray) -> list:
 
 
 def body_hide_mask(body, pkg: dict, mats: np.ndarray, bind: np.ndarray, meshes: list, game_tris: np.ndarray,
-                   nearest_vertex, stats: dict | None = None) -> np.ndarray:
+                   nearest_vertex, stats: dict | None = None, seams: np.ndarray | None = None,
+                   legs_only: tuple = (), garment: np.ndarray | None = None) -> np.ndarray:
     """Body vertices hidden under the clothes (the usual game asset fix of the body showing through the cloth, as
     Unreal "clip with mask" / Character Creator "hide inner mesh"). meshes: game mesh frames (F, M, 3) per variant
     (`hide_variants`); a body vertex is hidden if one variant covers it in every sampled frame.
     Covered: the ray along the body normal hits the game mesh within HIDE_RAY (HIDE_RAY_LEG for the legs: inner thighs
     see the skirt beyond the other leg) over the same limb (the shirt side does not cover the inner arm), or the game mesh
-    passes within HIDE_COVER outside the skin over the body around it. Small holes closed. bool per body vertex: the cloth
-    cover; `hide_offset` then moves its border (skin kept along the openings, or a safer cut)."""
+    passes within HIDE_COVER outside the skin over the body around it (an opening of the cloth: only right over it,
+    HIDE_EDGE_LAT; seams: the sewn game vertex pairs, not openings). legs_only: indices of the variants that cover only
+    the legs and the crotch (the recorded simulation: elsewhere the game shows the skinning, and a bra band sliding down
+    in the recording would cover a midriff left bare in the game). Small holes closed, the skin right under the
+    openings shown (`opening_skin`; garment: index per game vertex, for the openings under another garment). bool per
+    body vertex: the cloth cover; `hide_offset` then moves its border (skin
+    kept along the openings, or a safer cut)."""
     verts, tris = pkg["verts"], pkg["tris"].astype(np.int64)
     edges = body_edges(tris)
     parts = np.asarray(body.parts())
@@ -262,6 +348,7 @@ def body_hide_mask(body, pkg: dict, mats: np.ndarray, bind: np.ndarray, meshes: 
     # nearer to the shirt side than the torso): a cloth point covers only the body around it
     under = nearest_vertex(cloth_pts(bind), pkg["verts"])
     under_limb = limb[under[len(bind):]]                             # per game triangle (its centroid)
+    edge_pt = open_edge_points(gt, seams, len(bind))
     F = min(len(m) for m in meshes)
     frames = list(range(0, F, HIDE_EVERY)) + [F - 1]
     posed = []
@@ -269,8 +356,9 @@ def body_hide_mask(body, pkg: dict, mats: np.ndarray, bind: np.ndarray, meshes: 
         bp = np.asarray(body.pose(mats[f]), np.float32)
         posed.append((bp, np.asarray(body.normals(bp), np.float32)))
     hidden = np.zeros(len(verts), bool)
+    legs = leg | ((parts == 0) & low)
     for vi, M in enumerate(meshes):
-        cov = np.ones(len(verts), bool)
+        cov = legs.copy() if vi in legs_only else np.ones(len(verts), bool)
         for (bp, bn), f in zip(posed, frames):
             S = np.asarray(M[f], np.float32)
             idx = np.where(cov & ~hidden)[0]                          # only what is still undecided
@@ -279,8 +367,11 @@ def body_hide_mask(body, pkg: dict, mats: np.ndarray, bind: np.ndarray, meshes: 
             pts = cloth_pts(S)
             c = nearest_vertex(bp[idx], pts)
             dv = pts[c] - bp[idx]
-            near = ((np.linalg.norm(dv, axis=1) < HIDE_COVER) & ((dv * bn[idx]).sum(1) > -0.005)
-                    & (np.linalg.norm(verts[under[c]] - verts[idx], axis=1) < HIDE_SAME))
+            dn = (dv * bn[idx]).sum(1)
+            lat = np.linalg.norm(dv - dn[:, None] * bn[idx], axis=1)
+            near = ((np.linalg.norm(dv, axis=1) < HIDE_COVER) & (dn > -0.005)
+                    & (np.linalg.norm(verts[under[c]] - verts[idx], axis=1) < HIDE_SAME)
+                    & (~edge_pt[c] | (lat < HIDE_EDGE_LAT)))
             r = idx[~near]
             for g in range(3):                       # rays hit only the cloth of their limb (a sleeve in front is skipped)
                 rg, tg = r[limb[r] == g], under_limb == g
@@ -291,7 +382,9 @@ def body_hide_mask(body, pkg: dict, mats: np.ndarray, bind: np.ndarray, meshes: 
         hidden |= cov
         if stats is not None:
             stats.setdefault("variants", []).append([vi, int(cov.sum()), int(hidden.sum())])
-    hidden = _ring(_ring(hidden, edges, True), edges, False)                    # close pinholes
+    hidden = _fill_small_holes(hidden, edges, HIDE_HOLE)                        # close pinholes
+    hidden[opening_skin(bind, gt, seams, verts, nearest_vertex, garment,
+                        np.asarray(body.normals(verts.astype(np.float32)), np.float32))] = False
     if stats is not None:
         stats.update(closed=int(hidden.sum()), edge_mm=mean_edge(verts, edges) * 1000)
     return hidden
@@ -357,7 +450,10 @@ def skin_retopo(rt, x0: np.ndarray, frames: list, mats: np.ndarray, pkg: dict, n
     cover = np.asarray(rt.tris(), np.int64)
     if helper is not None and np.any(helper):
         cover = cover[~np.asarray(helper, bool)[np.asarray(rt.piece_ids(), np.int64)[cover[:, 0]]]]
-    hide = (body_hide_mask(body, pkg, mats, bind, hide_variants(skinned, Y, dev), cover, nearest_vertex)
+    offs = [g["vertex_offset"] for g in json.loads(rt.layout_json())["garments"]]
+    garment = np.searchsorted(np.asarray(offs), np.arange(len(bind)), side="right") - 1
+    hide = (body_hide_mask(body, pkg, mats, bind, hide_variants(skinned, Y, dev), cover, nearest_vertex, seams=seams,
+                           legs_only=(1,), garment=garment)
             if body is not None else np.zeros(0, bool))
     return {"bind": bind, "jidx": jidx, "jw": jw, "dev": dev_s, "dev_raw": dev, "dev_mean": dev_mean, "skinned": skinned,
             "hide": hide, "hide_edge_mm": mean_edge(pkg["verts"], body_edges(pkg["tris"])) * 1000 if len(hide) else 0.0}

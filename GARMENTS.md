@@ -39,6 +39,11 @@ Everything goes through one CLI (own server on :8771 + headless Edge; the app on
    its highest point is at the bodice seam (see `data/garments/openback.json`). Darts: two edges of one piece sewn
    to each other (`["bodiceF", 1, "bodiceF", 2]`); the piece the dart's edge is sewn to must be split at the dart.
 
+   Side seams: a convex peak on a side seam (curve widest at one point, then cutting in) stands out of the drape
+   as a small "ear"; keep side seams straight or gently curved through the widest level (`leggings.json` hip,
+   `sportbra.json` underarm). Knits (`"fabric": "knit"`): the sim knit is soft, 0 % ease already sits on the skin
+   and seam gaps grow with the tension, so cut ~5 % negative ease, not the 10-15 % of real stretch garments.
+
    Helper pieces (`"helper": true`): simulated like cloth, drawn as clear plastic in the editor, left out of every
    export (the skinned game mesh holds without them). Use them to keep a garment in place in animation, e.g. the
    clear back strap of `openback.json` stops the straps sliding off the shoulders. Their stretch is reported apart

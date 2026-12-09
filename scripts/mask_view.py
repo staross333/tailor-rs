@@ -45,7 +45,8 @@ else:
         Y = np.stack([(np.frombuffer(r["frames"][f], dtype="<f4", count=n * 3).reshape(n, 3)[idx] * bary[:, :, None]).sum(1)
                       for f in range(len(sk["skinned"]))])
         meshes = skm.hide_variants(sk["skinned"], Y, sk["dev_raw"])
-    h = skm.body_hide_mask(body, ent["pkg"], mats, sk["bind"], meshes, np.asarray(rt.tris(), np.int64), srv.nearest_vertex)
+    h = skm.body_hide_mask(body, ent["pkg"], mats, sk["bind"], meshes, np.asarray(rt.tris(), np.int64), srv.nearest_vertex,
+                           seams=np.asarray(rt.seam_pairs(), np.int64).reshape(-1, 2), legs_only=(1,) if len(meshes) > 1 else ())
 result = np.where(h)[0].tolist()
 '''
 hid = post("/api/debug/py", py)["result"]

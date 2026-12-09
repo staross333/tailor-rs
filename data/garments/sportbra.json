@@ -1,0 +1,91 @@
+{
+  "id": "sportbra",
+  "label": "Sports bra",
+  "slot": "top",
+  "fabric": "knit",
+  "color": [0.93, 0.5, 0.72],
+  "notes": "Knit sports bra (compression type, no cups): front + back, side seams and two strap seams; neckline, armholes and band hem left open. Edge order as the shell top: e0 hem, e1 side, e2 armhole, e3 strap, e4 neck, e5 strap, e6 armhole, e7 side. Cut with negative ease: bust `stretch` %, band `bandStretch` % (the band holds the bra down). Front wider than the back per quarter by dd = 1 + (bust - underbust) / 8 at both the band and the underarm (the cup's extra girth is in front; with +-1 cm the back had excess that stuck out at the side seams), the same offset at both ends so the side seams have equal lengths. Side seams are straight lines, the underarm end 1.5 cm in from the bust quarter, and the armhole leaves them almost horizontally so front + back form one curve under the arm: a side seam bulging out to the bust width at the bust line stood out as ears, as did a 45 deg armhole start (a point). Hem `bandDrop` cm below the underbust line. Straps: `strap` cm wide on the neck -> shoulder line, starting `strapAt` of the way out. V neckline down to `neckV` cm above the bust line. Back: `racer` blends the same points from a scoop back (neckline `backLow` cm above the hem) to a racerback (straps meet a centre panel `racerW` x `racerH`): with the scoop back the tightening knit slid the straps off the shoulders within 60 frames and the bra ended round the upper arms; the racerback holds them (default 1).",
+  "params": [
+    {"name": "bust", "label": "Bust (body)", "default": 88, "min": 70, "max": 140},
+    {"name": "underbust", "label": "Underbust (body)", "default": 74, "min": 55, "max": 130},
+    {"name": "stretch", "label": "Negative ease at the bust", "default": 6, "min": 0, "max": 20, "unit": "%"},
+    {"name": "bandStretch", "label": "Negative ease at the band", "default": 10, "min": 0, "max": 25, "unit": "%"},
+    {"name": "bandDrop", "label": "Hem below the underbust", "default": 3, "min": 0, "max": 15},
+    {"name": "strap", "label": "Strap width", "default": 3.5, "min": 1.5, "max": 8},
+    {"name": "strapAt", "label": "Strap position (0 = at the neck)", "default": 0.15, "min": 0, "max": 0.6, "step": 0.05, "unit": ""},
+    {"name": "neckV", "label": "Neckline: V bottom above the bust line", "default": 5, "min": -2, "max": 14},
+    {"name": "racer", "label": "Racerback (0 = scoop back)", "default": 1, "min": 0, "max": 1, "step": 0.05, "unit": ""},
+    {"name": "racerW", "label": "Racerback: centre panel half width", "default": 3, "min": 1.5, "max": 8, "advanced": true},
+    {"name": "racerH", "label": "Racerback: centre panel height", "default": 8, "min": 2, "max": 20, "advanced": true},
+    {"name": "backLow", "label": "Scoop back: neckline above the hem", "default": 12, "min": 3, "max": 25},
+    {"name": "armDrop", "label": "Armhole drop", "default": 2, "min": 0, "max": 8},
+    {"name": "neckWidth", "label": "Neck half width", "default": 8, "min": 5, "max": 14, "advanced": true},
+    {"name": "ubY", "label": "Underbust line above the waist", "default": 12, "min": 4, "max": 25, "advanced": true},
+    {"name": "bustY", "label": "Bust line above the waist", "default": 22, "min": 10, "max": 35, "advanced": true}
+  ],
+  "fit": [
+    ["bust", "girth.bust"],
+    ["underbust", "girth.underbust"],
+    ["ubY", "level.underbust - level.waist"],
+    ["bustY", "level.bust - level.waist"],
+    ["neckWidth", "clamp(girth.neck_base / 5.2 + 1, 5, 14)"]
+  ],
+  "let": [
+    ["kb", "1 - stretch / 100"],
+    ["ku", "1 - bandStretch / 100"],
+    ["yH", "ubY - bandDrop"],
+    ["dd", "1 + max(bust - underbust, 0) / 8"],
+    ["uF", "underbust * ku / 4 + dd"],
+    ["uB", "underbust * ku / 4 - dd"],
+    ["bF", "bust * kb / 4 + dd"],
+    ["bB", "bust * kb / 4 - dd"],
+    ["ua", "underarm_y - armDrop"],
+    ["sl", "hypot(shoulder_x - neckWidth, neck_y - shoulder_y)"],
+    ["t0", "strapAt"],
+    ["t1", "min(strapAt + strap / sl, 0.95)"],
+    ["six", "lerp(neckWidth, shoulder_x, t0)"], ["siy", "lerp(neck_y, shoulder_y, t0)"],
+    ["sox", "lerp(neckWidth, shoulder_x, t1)"], ["soy", "lerp(neck_y, shoulder_y, t1)"],
+    ["yV", "min(bustY + neckV, ua - 1)"],
+    ["yBk", "min(yH + backLow, ua - 2)"]
+  ],
+  "pieces": [
+    {"id": "front", "name": "Front", "place": "Front", "clearance": 1.5,
+     "pts": [
+       ["c", "-uF", "yH"],
+       ["c", "uF", "yH"],
+       ["c", "bF - 1.5", "ua"], ["s", "bF - 4.5", "ua + 0.4"], ["s", "sox + 1", "lerp(ua, soy, 0.6)"],
+       ["c", "sox", "soy"],
+       ["c", "six", "siy"], ["s", "six * 0.85", "lerp(siy, yV, 0.45)"], ["s", "2.2", "yV + 1.6"], ["s", 0, "yV"], ["s", "-2.2", "yV + 1.6"], ["s", "-six * 0.85", "lerp(siy, yV, 0.45)"],
+       ["c", "-six", "siy"],
+       ["c", "-sox", "soy"], ["s", "-(sox + 1)", "lerp(ua, soy, 0.6)"], ["s", "-(bF - 4.5)", "ua + 0.4"],
+       ["c", "-(bF - 1.5)", "ua"]
+     ]},
+    {"id": "back", "name": "Back", "place": "Back", "clearance": 1.5,
+     "let": [
+       ["r", "racer"],
+       ["yR", "ua + 2"],
+       ["yN", "min(yR + racerH, siy - 6)"],
+       ["a1x", "lerp(bB - 4.5, bB - 6.5, r)"], ["a1y", "ua + 0.4"],
+       ["a2x", "lerp(sox + 0.5, racerW + 0.4, r)"], ["a2y", "lerp(lerp(ua, soy, 0.6), yR + 4, r)"],
+       ["n1x", "lerp(six * 0.9, lerp(six, 1, 0.55), r)"], ["n1y", "lerp(lerp(siy, yBk, 0.5), lerp(siy, yN, 0.55), r)"],
+       ["n2x", "lerp(six * 0.5, 1.2, r)"], ["n2y", "lerp(yBk + 1, yN + 0.6, r)"],
+       ["n3y", "lerp(yBk, yN, r)"]
+     ],
+     "pts": [
+       ["c", "-uB", "yH"],
+       ["c", "uB", "yH"],
+       ["c", "bB - 1.5", "ua"], ["s", "a1x", "a1y"], ["s", "a2x", "a2y"],
+       ["c", "sox", "soy"],
+       ["c", "six", "siy"], ["s", "n1x", "n1y"], ["s", "n2x", "n2y"], ["s", 0, "n3y"], ["s", "-n2x", "n2y"], ["s", "-n1x", "n1y"],
+       ["c", "-six", "siy"],
+       ["c", "-sox", "soy"], ["s", "-a2x", "a2y"], ["s", "-a1x", "a1y"],
+       ["c", "-(bB - 1.5)", "ua"]
+     ]}
+  ],
+  "seams": [
+    ["front", 1, "back", 7],
+    ["front", 7, "back", 1],
+    ["front", 3, "back", 5],
+    ["front", 5, "back", 3]
+  ]
+}

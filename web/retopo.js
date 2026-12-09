@@ -1,7 +1,8 @@
 // Retopo tab (M6): game topology made on the flat pattern pieces (quad planes), shown in 3D on the cloth and in 2D as a flat
 // layout coloured by patch. The server (POST /api/retopo) sends the quad mesh in pattern space plus the locator (3 simulation
 // vertices + barycentrics per game vertex); every time the cloth view gets positions (`tailor:clothpos`, dispatched by
-// app.js: live simulation, recorded playback, the arranged start) the game mesh is posed here, lifted OFFSET along its normals.
+// app.js: live simulation, recorded playback, the arranged start) the game mesh is posed here, lifted OFFSET along its normals
+// while drawn over the high-res cloth (wireframe view; the patches and the live game cloth replace the cloth: not lifted).
 // Export prep: skin the game mesh (needs a cloth recording, Animate tab), then play the game cloth live: the server steps the
 // solver on the game mesh in real time over a looping clip and streams its positions (`tailor:gameframe`).
 const $ = (id) => document.getElementById(id);
@@ -314,8 +315,11 @@ function finish() {
     const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
     for (const i of [a, b, c]) { N[i] += nx; N[i + 1] += ny; N[i + 2] += nz; }
   }
+  // lifted only over the shown high-res cloth (the wireframe on it); the patches / the live game cloth replace that cloth
+  // and are shown where they are (3.5 mm from the skin, the solver's contact distance; the skinned asset skin.PUSH)
+  const c = R.ctx && R.ctx.cloth(), off = c && c.mesh && c.mesh.visible ? OFFSET : 0;
   for (let m = 0; m < M; m++) {
-    const l = Math.hypot(N[3 * m], N[3 * m + 1], N[3 * m + 2]) || 1, s = OFFSET / l;
+    const l = Math.hypot(N[3 * m], N[3 * m + 1], N[3 * m + 2]) || 1, s = off / l;
     for (let k = 0; k < 3; k++) Q[3 * m + k] = P[3 * m + k] + N[3 * m + k] * s;
   }
   const mp = R.meshPos;

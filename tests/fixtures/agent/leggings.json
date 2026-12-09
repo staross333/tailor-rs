@@ -1,0 +1,48 @@
+{
+ "presets": [
+  "leggings"
+ ],
+ "params": {},
+ "bodies": {
+  "3d74280b": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "leggings",
+     "hem_cm": 12.35,
+     "top_cm": 109.27,
+     "strain_p95_pct": 18.05,
+     "ease": {
+      "waist": 4.12,
+      "high_hip": 5.12,
+      "hip": 2.47,
+      "thigh_L": 3.08,
+      "knee_L": 3.07,
+      "calf_L": 2.88
+     }
+    }
+   ]
+  },
+  "db454a70": {
+   "ok": true,
+   "warnings": 0,
+   "garments": [
+    {
+     "preset": "leggings",
+     "hem_cm": 12.48,
+     "top_cm": 110.57,
+     "strain_p95_pct": 19.76,
+     "ease": {
+      "waist": 2.98,
+      "high_hip": 4.32,
+      "hip": 2.27,
+      "thigh_L": 4.56,
+      "knee_L": 3.15,
+      "calf_L": 3.1
+     }
+    }
+   ]
+  }
+ }
+}

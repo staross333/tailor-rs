@@ -66,13 +66,13 @@ What game assets do, all three:
 - *Exact weights where the cloth touches* (as in "Robust Skin Weights Transfer via Weight Inpainting", SIGGRAPH Asia
   2023): touching game vertices take the body weights interpolated at the closest point of the body surface, unsmoothed;
   only loose cloth gets weights inpainted over the cloth (`loose_weights`) and smoothed.
-- *Skin offset*: the bind game mesh is pushed out to `PUSH` (8 mm) from the body along the SDF gradient.
+- *Skin offset*: the bind game mesh is pushed out to `PUSH` (4 mm, just outside the simulated cloth; 8 mm made tight knits stand off the skin) from the body along the SDF gradient.
 - *Body hidden under the clothes* (Unreal "clip with mask", Character Creator "hide inner mesh"): body vertices whose
   normal ray hits the game mesh of the same limb within 15 cm (35 cm for the legs and crotch: an inner thigh sees a long
-  skirt beyond the other leg), or with the mesh within 3 cm outside, in every 10th frame of the recording, for one of two
+  skirt beyond the other leg), or with the mesh within 3 cm outside (only right over it for an opening of the cloth: a hem, a waistband top), in every 10th frame of the recording, for one of two
   versions of the game mesh (`hide_variants`): as in the game (skinned, recorded where the cloth swings more than 8 cm,
   so a hem does not uncover a hidden shin) or the recorded simulation (it collides with the legs: a long skirt contains
-  the striding thigh that its skinning lets out through the front). Pinholes closed, 1.5 cm of skin kept along the
+  the striding thigh that its skinning lets out through the front). Pinholes (shown islands of up to 12 vertices) closed, so a bare midriff between a top and leggings stays shown; 1.5 cm of skin kept along the
   openings. Sent with the skin (`hide`, u8 per body vertex) and applied in the Retopo tab ("hide the body under the
   clothes").
 
