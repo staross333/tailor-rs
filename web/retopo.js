@@ -5,10 +5,16 @@
 // while drawn over the high-res cloth (wireframe view; the patches and the live game cloth replace the cloth: not lifted).
 // Export prep: skin the game mesh (needs a cloth recording, Animate tab), then play the game cloth live: the server steps the
 // solver on the game mesh in real time over a looping clip and streams its positions (`tailor:gameframe`).
+// Per piece settings: the ⚙ on each piece of the pattern view opens a menu (topology, mesh size, horizontal / vertical
+// resolution); the panel's topology is the default of the pieces left on "default", its scale multiplies every size.
 const $ = (id) => document.getElementById(id);
 const OFFSET = 0.004; // m, along the vertex normals (the wire / patch mesh sits above the cloth)
+const BASE_CM = 2.5;  // piece mesh size when not set in its menu (x the panel's scale)
 
 const R = {
+  pieces: {},                                          // {garment key: {source piece id: {topo, size, rx, ry}}} (set fields only)
+  menu: null,                                          // the open piece menu {el, gkey, id}
+  dataKey: '', dataParams: null,                       // the settings R.data was built with
   ctx: null, data: null, req: null, busy: false, again: false, timer: 0, seq: 0, active: false, stale: false,
   mesh: null, wire: null, group: null, P: null, N: null, Q: null, meshPos: null, raf: 0, lastPos: null, patchCol: null,
   skin: null, w: null,                                 // export prep: skinned game mesh + per-vertex sim weight
@@ -147,16 +153,16 @@ function hideMask(index) {
   return m;
 }
 
-/** The skin belongs to the shown game mesh (same vertex count and size)? */
+/** The skin belongs to the shown game mesh (same settings, same vertex count)? */
 function skinOk() {
-  return !!(R.skin && R.data && R.skin.M === R.data.hdr.mcount && Math.abs(R.skin.hdr.retopo_spacing - R.data.hdr.spacing_cm) < 1e-3);
+  return !!(R.skin && R.data && R.skin.M === R.data.hdr.mcount && R.skin.hdr.retopo_key === R.data.hdr.retopo_key);
 }
 
 function requestSkin() {
   if (!quadTopology() || !R.data) { $('rt-skin-info').textContent = 'build the quad game mesh first'; return; }
   $('rt-skin-info').textContent = 'skinning...';
   $('rt-skin').disabled = true;
-  simcmd({ cmd: 'skin', retopo_spacing: R.data.hdr.spacing_cm });
+  simcmd({ cmd: 'skin', ...R.dataParams });
 }
 
 async function onSkin(m) {
@@ -245,7 +251,31 @@ function parse(buf) {
 
 // the retopo overlays (3D view + flat layout) apply while the Retopo tab is open; the Material and Export tabs show the
 // game mesh in material colours when it is what gets exported (Export tab: game mesh); elsewhere the cloth is the sim mesh
-function quadTopology() { return $('rt-topo').value === 'quad'; }
+// game mesh shown (quad planes or the body topology) vs the simulation triangles
+function quadTopology() { return $('rt-topo').value !== 'tri'; }
+/** Default game mesh topology of the pieces: quad planes, or the body's own quads under the drape. */
+function gameTopo() { return $('rt-topo').value === 'body' ? 'body' : 'quad'; }
+/** Some piece gets the body topology (made on the drape: rebuilt when the drape changes). */
+function anyBody() {
+  if (gameTopo() === 'body') return true;
+  return Object.values(R.pieces).some((g) => Object.values(g).some((s) => s.topo === 'body'));
+}
+const gkeyOf = (g) => (g.slot || '') + ':' + g.preset;
+
+/** The game mesh settings for the server (/api/retopo, skin, export): the default, the scale, and per garment (request
+ *  order) the settings of every piece id (a mirror takes its source's). */
+function params(base) {
+  const req = base || R.ctx.request(), pv = R.ctx.patternView();
+  const per = (req ? req.garments : []).map((g) => {
+    const k = gkeyOf(g), set = R.pieces[k];
+    if (!set || !Object.keys(set).length) return {};
+    const out = {}, pg = pv && pv.garments.find((x) => x.key === k);
+    if (pg) for (const p of pg.outline.pieces) { const s = set[p.mirror_of || p.id]; if (s) out[p.id] = s; }
+    else Object.assign(out, set);
+    return out;
+  });
+  return { retopo_spacing: BASE_CM, retopo_scale: +$('rt-scale').value, retopo_topo: gameTopo(), retopo_pieces: per };
+}
 function assetView() { return (R.tab === 'material' || R.tab === 'export') && $('ex-mesh').value === 'game'; }
 function mode() { return R.active ? $('rt-view').value : assetView() ? ($('g3d-wire').checked ? 'both' : 'patches') : 'off'; }
 function wantQuad() { return R.active ? quadTopology() : assetView(); }
@@ -397,6 +427,12 @@ function syncClips() {
 function applyFlat() {
   const pv = R.ctx.patternView(), on = R.active && $('rt-flat').checked;
   if (!pv) return;
+  // the per piece settings: gears on the pieces while the Retopo tab shows a quad game mesh
+  pv.onGear = openMenu;
+  pv.gearMarks = marks();
+  const gears = R.active && quadTopology();
+  if (pv.opts.gears !== gears) pv.setOption('gears', gears);
+  if (R.menu) R.menu.el.hidden = !gears;
   if (!R.active) {
     pv.setOption('retopo', false);
     pv.setOption('mesh', $('pat-mesh').checked);
@@ -428,7 +464,9 @@ function maps2d() {
 function summary() {
   const d = R.data, bad = [];
   if (d) for (const g of d.hdr.stats.garments) for (const p of g.pieces) if (p.invalid) bad.push(`${g.id} / ${p.id}`);
-  $('rt-summary').textContent = bad.length ? `⚠ invalid quads on ${bad.join(', ')}: try another game mesh size` : '';
+  const t = d && d.hdr.piece_topo, mixed = t && t.includes('body') && t.includes('quad');
+  $('rt-summary').textContent = (bad.length ? `⚠ invalid quads on ${bad.join(', ')}: try another mesh size (⚙ on the piece). ` : '')
+    + (mixed ? 'Body and quad pieces meet on unwelded seams.' : '');
 }
 
 async function build() {
@@ -440,14 +478,15 @@ async function build() {
   const seq = ++R.seq;
   info.textContent = 'building...';
   try {
-    const body = { ...base, retopo_spacing: +$('rt-sp').value };
+    const prm = params(base), key = JSON.stringify(prm);
+    const body = { ...base, ...prm };
     const t0 = performance.now();
     const r = await fetch('/api/retopo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     if (!r.ok) throw new Error(r.status + ' ' + (await r.text()));
     const data = parse(await r.arrayBuffer());
     if (seq === R.seq && !R.again) {
       stopGame();                                       // the game cloth ran on the old game mesh
-      R.data = data; R.req = base; R.stale = false;
+      R.data = data; R.req = base; R.stale = false; R.dataKey = key; R.dataParams = prm;
       buildObjects();
       R.ctx.patternView()?.setRetopo(maps2d());
       applyView(); applyFlat(); summary(); recolor();
@@ -461,6 +500,7 @@ async function build() {
   } finally {
     R.busy = false;
     if (R.again) schedule(0);
+    menuInfo();                                         // the piece's quads in the new game mesh
   }
 }
 
@@ -469,13 +509,170 @@ function schedule(delay) {
   R.timer = setTimeout(build, delay);
 }
 
+/** The game mesh settings changed: rebuild (now if the Retopo tab is open, else when it opens). */
+function changed(delay) {
+  if (!quadTopology() || JSON.stringify(params()) === R.dataKey) return;
+  R.stale = true;
+  if (wantQuad()) schedule(delay);
+}
+
+// ---- per piece settings menu (floating in the pattern view, stays until closed)
+function marks() {
+  const out = {};
+  for (const [k, set] of Object.entries(R.pieces)) for (const id of Object.keys(set)) (out[k] ||= {})[id] = true;
+  return out;
+}
+
+const menuPiece = () => {
+  const pv = R.ctx.patternView(), m = R.menu;
+  const g = pv && m && pv.garments.find((x) => x.key === m.gkey);
+  return g ? { g, p: g.outline.pieces.find((x) => x.id === m.id) } : null;
+};
+
+function openMenu(gkey, id, ev) {
+  const pv = R.ctx.patternView();
+  if (!pv) return;
+  if (!R.menu) {
+    const el = document.createElement('div');
+    el.className = 'rt-pmenu';
+    el.innerHTML = `
+      <div class="hd"><b class="nm"></b><button class="small x" title="close">✕</button></div>
+      <div class="row"><select class="topo"></select></div>
+      <div class="sl sz" title="target edge length of the quads (before the panel's scale)"><div class="sl-h"><span>Mesh size</span><span class="mono szv"></span></div>
+        <input type="range" class="size" min="1" max="6" step="0.1"></div>
+      <div class="sl rxs" title="more (> 1) or fewer (< 1) quads across the piece (pattern x)"><div class="sl-h"><span>Horizontal res.</span><span class="mono rxv"></span></div>
+        <input type="range" class="rx" min="0.25" max="4" step="0.05"></div>
+      <div class="sl rys" title="more (> 1) or fewer (< 1) quads along the piece (pattern y)"><div class="sl-h"><span>Vertical res.</span><span class="mono ryv"></span></div>
+        <input type="range" class="ry" min="0.25" max="4" step="0.05"></div>
+      <div class="mut small hint">Sewn edges share their vertex counts (the finer side wins), so neighbours follow along their seams. Double-click a slider: default.</div>
+      <div class="ft"><button class="small reset" title="back to the panel's defaults">Reset</button><span class="mut small inf"></span></div>`;
+    pv.box.appendChild(el);
+    const q = (s) => el.querySelector(s);
+    R.menu = { el, q };
+    q('.x').onclick = closeMenu;
+    q('.reset').onclick = () => setPiece(null);
+    q('.topo').onchange = () => setPiece({ topo: q('.topo').value || undefined });
+    q('.size').oninput = () => setPiece({ size: +q('.size').value });
+    q('.rx').oninput = () => setPiece({ rx: +q('.rx').value });
+    q('.ry').oninput = () => setPiece({ ry: +q('.ry').value });
+    for (const c of ['.size', '.rx', '.ry']) q(c).ondblclick = () => setPiece({ [c.slice(1)]: undefined });   // back to default
+    // drag by the header; keep inside the pattern view
+    q('.hd').onpointerdown = (e) => {
+      if (e.target.closest('button')) return;
+      const x0 = e.clientX - el.offsetLeft, y0 = e.clientY - el.offsetTop;
+      const mv = (m) => place(m.clientX - x0, m.clientY - y0);
+      const up = () => { window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); };
+      window.addEventListener('pointermove', mv); window.addEventListener('pointerup', up);
+    };
+    // the pattern view does not pan / zoom under the menu
+    for (const t of ['pointerdown', 'wheel', 'dblclick']) el.addEventListener(t, (e) => e.stopPropagation());
+  }
+  R.menu.gkey = gkey; R.menu.id = id;
+  R.menu.el.hidden = false;
+  menuFill();
+  const r = pv.box.getBoundingClientRect();
+  place(ev.clientX - r.left + 14, ev.clientY - r.top - 10);   // next to the gear clicked
+}
+
+function place(x, y) {
+  const el = R.menu.el, box = el.parentElement;
+  el.style.left = Math.max(0, Math.min(x, box.clientWidth - el.offsetWidth)) + 'px';
+  el.style.top = Math.max(0, Math.min(y, box.clientHeight - el.offsetHeight)) + 'px';
+}
+
+function closeMenu() {
+  if (!R.menu) return;
+  R.menu.el.hidden = true;
+  R.menu.gkey = R.menu.id = null;
+}
+
+/** Menu controls from the piece's settings. */
+function menuFill() {
+  const m = R.menu;
+  if (!m || !m.gkey) return;
+  const mp = menuPiece();
+  if (!mp || !mp.p) { closeMenu(); return; }
+  const s = (R.pieces[m.gkey] || {})[m.id] || {}, q = m.q;
+  q('.nm').textContent = mp.p.name;
+  const dn = $('rt-topo').value === 'body' ? 'body topology' : 'quad planes';
+  q('.topo').innerHTML = `<option value="">default (${dn})</option><option value="quad">Quad planes</option><option value="body">Body topology (SOMA quads)</option>`;
+  q('.topo').value = s.topo || '';
+  q('.size').value = s.size || BASE_CM;
+  q('.rx').value = s.rx || 1;
+  q('.ry').value = s.ry || 1;
+  menuInfo();
+}
+
+/** Menu labels: the sizes after the scale, the piece's quads in the current game mesh. */
+function menuInfo() {
+  const m = R.menu;
+  if (!m || !m.gkey) return;
+  const s = (R.pieces[m.gkey] || {})[m.id] || {}, q = m.q, scale = +$('rt-scale').value;
+  const body = (s.topo || gameTopo()) === 'body';
+  for (const c of ['.sz', '.rxs', '.rys']) { q(c).classList.toggle('off', body); q(c).querySelector('input').disabled = body; }
+  const size = (s.size || BASE_CM) * scale, rx = s.rx || 1, ry = s.ry || 1;
+  q('.szv').textContent = `${(s.size || BASE_CM).toFixed(1)} cm${s.size ? '' : ' (default)'}` + (scale !== 1 ? ` → ${size.toFixed(1)}` : '');
+  q('.rxv').textContent = `×${rx.toFixed(2)} · ${(size / rx).toFixed(1)} cm`;
+  q('.ryv').textContent = `×${ry.toFixed(2)} · ${(size / ry).toFixed(1)} cm`;
+  // quads of this piece (and its mirrors) in the shown game mesh
+  let n = null;
+  const d = R.data, mp = menuPiece();
+  if (d && R.req && mp) {
+    const gi = R.req.garments.findIndex((g) => gkeyOf(g) === m.gkey), lg = gi >= 0 && d.hdr.layout.garments[gi];
+    if (lg) {
+      const ids = new Set(mp.g.outline.pieces.filter((p) => (p.mirror_of || p.id) === m.id).map((p) => p.id));
+      n = lg.pieces.filter((p) => ids.has(p.name)).reduce((a, p) => a + p.quad_count, 0);
+    }
+  }
+  q('.inf').textContent = (n != null ? `${n.toLocaleString()} quads` : '') + (R.busy ? ' · rebuilding...' : '')
+    + (mp && mp.g.outline.pieces.some((p) => p.mirror_of === m.id) ? ' · mirror too' : '');
+}
+
+/** Change the open menu's piece settings (null = all back to default); fields set to undefined go back to default. */
+function setPiece(patch) {
+  const m = R.menu;
+  if (!m || !m.gkey) return;
+  const set = (R.pieces[m.gkey] ||= {});
+  const s = patch ? { ...(set[m.id] || {}), ...patch } : {};
+  for (const k of Object.keys(s)) {
+    if (s[k] === undefined || s[k] === '' || (k === 'size' && Math.abs(s[k] - BASE_CM) < 1e-6) || ((k === 'rx' || k === 'ry') && Math.abs(s[k] - 1) < 1e-6)) delete s[k];
+  }
+  if (Object.keys(s).length) set[m.id] = s; else delete set[m.id];
+  if (!Object.keys(set).length) delete R.pieces[m.gkey];
+  R.ctx.patternView()?.setGearMarks(marks());
+  changed(patch && !('topo' in patch) ? 300 : 0);      // sliders: wait for the drag to settle
+  // the controls follow when a field went back to its default; else only the labels
+  if (!patch || 'topo' in patch || Object.values(patch).includes(undefined)) menuFill(); else menuInfo();
+  document.dispatchEvent(new CustomEvent('tailor:changed', { detail: { what: 'retopo' } }));
+}
+
 export const Retopo = {
   state: R,                       // for the debug bridge (debug.js)
+  /** Game mesh settings for the server (export): default topology, scale, per piece settings. */
+  params: () => params(),
+  /** Per piece settings, for the project file. */
+  snapshot: () => structuredClone(R.pieces),
+  restore(p) {
+    R.pieces = p && typeof p === 'object' ? structuredClone(p) : {};
+    R.ctx.patternView()?.setGearMarks(marks());
+    menuFill();
+    changed(0);
+  },
   init(ctx) {
     R.ctx = ctx;
-    $('rt-sp').oninput = () => { $('rt-spval').textContent = (+$('rt-sp').value).toFixed(1) + ' cm'; schedule(300); };
+    const scaleUi = () => {
+      const s = +$('rt-scale').value;
+      $('rt-scaleval').textContent = `×${s.toFixed(2)} · ${(BASE_CM * s).toFixed(1)} cm`;
+      menuInfo();
+    };
+    $('rt-scale').oninput = () => { scaleUi(); changed(300); };
+    scaleUi();                                          // label of the browser-kept value on reload
     $('rt-build').onclick = () => schedule(0);
-    $('rt-topo').onchange = () => { if (!quadTopology()) stopGame(); applyView(); applyFlat(); if (quadTopology() && !R.data) schedule(0); };
+    $('rt-topo').onchange = () => {
+      if (!quadTopology()) stopGame();
+      applyView(); applyFlat(); menuFill();
+      changed(0);
+    };
     $('rt-view').onchange = applyView;
     $('rt-flat').onchange = applyFlat;
     // the cloth view got positions (live sim / recording / arranged start): pose the game mesh with them
@@ -502,6 +699,8 @@ export const Retopo = {
     document.addEventListener('tailor:recorded', () => {
       // a new recording / reset: the skin measured the old one (the server stops the game cloth itself)
       if (R.skin) { R.skin = null; R.w = null; updateWeights(); applyBodyMask(false); $('rt-skin-info').textContent = 'recording changed: skin again'; }
+      // the body topology is made on the recording's drape
+      if (anyBody()) { R.stale = true; if (wantQuad()) schedule(0); }
       gameButtons();
     });
     document.addEventListener('tailor:tab', (e) => {
@@ -509,6 +708,8 @@ export const Retopo = {
       R.active = R.tab === 'retopo';
       if (!R.active) stopGame();                        // the game cloth is a Retopo tab view
       if (R.active) syncClips();
+      // the body topology follows the drape, which may have moved since (Tailor tab)
+      if (R.active && anyBody() && !R.live) R.stale = true;
       refresh(); gameButtons();
     });
     // the Material / Export views: the exported mesh, its colours, the body cut under the clothes

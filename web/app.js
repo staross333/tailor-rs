@@ -879,10 +879,12 @@ Materials.init({ patternView: () => Garments.patternView(), garmentData: () => g
 Export.init({
   request: () => Garments.request(),
   materials: () => Materials.forExport(garmentData),
+  decals: () => Materials.decalCount(),
   skinned: () => !!Retopo.state.skin,
+  retopo: () => Retopo.params(),                    // the game mesh settings (default + per piece)
   project: () => Project.current(),
 });
 Project.init({
   ready: Promise.all([infoReady, garmentsReady]),
-  job: () => S.job, loadBody, Garments, Materials, Sim, Export,
+  job: () => S.job, loadBody, Garments, Materials, Sim, Export, Retopo,
 });

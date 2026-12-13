@@ -5,8 +5,10 @@
 // localStorage and in the open project, and go into the .blend (Export tab).
 // Bake: Blender packs the pieces into one atlas and bakes colour / normal / roughness (python/toile/bake.py); the result
 // carries a transform per piece (pattern cm -> atlas uv), so the 3D view (sim or game mesh) and the export put the atlas
-// on any mesh of those pieces. A bake is current while the materials, fills and pieces are those it was made from.
+// on any mesh of those pieces. A bake is current while the materials, fills, decals (decals.js) and pieces are those it was
+// made from.
 import * as THREE from 'three';
+import { Decals } from '/decals.js';
 
 const $ = (id) => document.getElementById(id);
 const STORE = 'toile-materials';
@@ -67,7 +69,7 @@ const norm = (m) => ({ ...m, fabric: m.fabric || '', scale: +m.scale > 0 ? +m.sc
 
 function save() {
   localStorage.setItem(STORE, JSON.stringify({ mats: M.mats, sel: M.sel, assign: M.assign, nextId: M.nextId,
-    harmony: $('mt-harmony').value, base: $('mt-base').value, bake: M.bake }));
+    harmony: $('mt-harmony').value, base: $('mt-base').value, bake: M.bake, decals: Decals.snapshot() }));
 }
 
 function load() {
@@ -75,6 +77,7 @@ function load() {
     const s = JSON.parse(localStorage.getItem(STORE) || 'null');
     if (s && Array.isArray(s.mats)) {
       Object.assign(M, { mats: s.mats.map(norm), sel: s.sel, assign: s.assign || {}, nextId: s.nextId || s.mats.length + 1, bake: s.bake || null });
+      Decals.restore(s.decals);
       if (s.harmony && HARMONIES[s.harmony]) $('mt-harmony').value = s.harmony;
       if (s.base) $('mt-base').value = s.base;
       return;
@@ -189,8 +192,8 @@ function garmentsShown() {
   return pv ? pv.garments.map((g) => ({ key: g.key, pieces: g.outline.pieces.length })) : [];
 }
 
-function pick(key, pieceNo, ev) {
-  if (!M.active || M.sel == null) return;
+function pick(key, pieceNo, ev, pt) {
+  if (!M.active || Decals.pick(key, pieceNo, pt) || M.sel == null) return;
   const a = (M.assign[key] ||= {});
   if (ev.shiftKey) {
     const g = garmentsShown().find((x) => x.key === key);
@@ -216,14 +219,15 @@ function pieceMats(m) {
 
 // ---- bake
 const sigCache = { m: null, gen: -1, sig: '' };
-/** What a bake depends on: the cloth mesh (counts + a uv checksum) and every piece's colour / fabric / scale. */
+/** What a bake depends on: the cloth mesh (counts + a uv checksum), every piece's colour / fabric / scale, the decals. */
 function bakeSig(m) {
   if (!m) return '';
   if (sigCache.m === m && sigCache.gen === M.gen) return sigCache.sig;
   let c = 0;
   for (let i = 0; i < m.uv.length; i++) c += m.uv[i] * ((i % 13) + 1);
   const pm = pieceMats(m).map((x) => (x ? [x.color, fab(x.fabric) ? x.fabric : '', fab(x.fabric) ? x.scale : 1] : null));
-  Object.assign(sigCache, { m, gen: M.gen, sig: JSON.stringify([m.hdr.vcount, m.hdr.tcount, c.toFixed(2), pm]) });
+  const dc = Decals.forBake(m);                   // only when there are some: the bakes of older projects stay current
+  Object.assign(sigCache, { m, gen: M.gen, sig: JSON.stringify([m.hdr.vcount, m.hdr.tcount, c.toFixed(2), pm, ...(dc.length ? [dc] : [])]) });
   return sigCache.sig;
 }
 
@@ -233,6 +237,7 @@ function bakedView() { return bakeCurrent() && $('mt-bview').checked; }
 
 function renderBake() {
   const s = $('mt-bstat'), m = garmentData();
+  Decals.refreshNames();
   $('mt-bake').disabled = M.baking || !m;
   $('mt-bake').textContent = M.baking ? 'Baking...' : 'Bake textures';
   if (M.baking) s.textContent = 'Blender is packing the pieces and baking...';
@@ -240,7 +245,7 @@ function renderBake() {
   else if (!m) s.textContent = 'build the garments first (Tailor tab)';
   else if (!M.bake) s.textContent = 'not baked: the 3D view repeats the fabric tiles; the export gets one material per colour';
   else if (M.bake.missing) s.textContent = 'the baked files are gone: bake again';
-  else if (!bakeCurrent()) s.textContent = 'the materials or pieces changed since the bake: bake again';
+  else if (!bakeCurrent()) s.textContent = 'the materials, decals or pieces changed since the bake: bake again';
   else s.textContent = `baked ${M.bake.size} px` + (M.bake.cached ? ' (unchanged)' : ` in ${(M.bake.ms / 1000).toFixed(1)} s`) + ': the export uses it';
 }
 
@@ -256,6 +261,7 @@ async function bake() {
       body: JSON.stringify({
         uv: Array.from(m.uv, (x) => Math.round(x * 1e4) / 1e4), tris: Array.from(m.tris), pid: Array.from(m.pid),
         size: +$('mt-bsize').value, materials: ex.materials, piece_materials: ex.piece_materials,
+        decals: Decals.forBake(m),
       }),
     });
     if (!r.ok) {
@@ -350,12 +356,14 @@ export const Materials = {
     $('mt-clear').onclick = () => { M.assign = {}; changed(); };
     $('mt-bake').onclick = bake;
     $('mt-bview').onchange = changed;
+    Decals.init({ patternView: ctx.patternView, changed });
     renderList();
     renderBake();
     document.addEventListener('tailor:tab', (e) => {
       M.active = e.detail.tab === 'material';
       const pv = M.ctx.patternView();
       if (pv) { pv.onPick = pick; pv.setPicking(M.active); }
+      Decals.setActive(M.active);
     });
     // the pattern view exists once the garments module is up
     const pv = M.ctx.patternView();
@@ -369,14 +377,17 @@ export const Materials = {
   },
   /** Project file (project.js): the materials, the pieces they fill, the bake. */
   snapshot() {
-    return { mats: M.mats, sel: M.sel, assign: M.assign, nextId: M.nextId, harmony: $('mt-harmony').value, base: $('mt-base').value, bake: M.bake };
+    return { mats: M.mats, sel: M.sel, assign: M.assign, nextId: M.nextId, harmony: $('mt-harmony').value, base: $('mt-base').value, bake: M.bake, decals: Decals.snapshot() };
   },
+  /** Decals on the built garments (they are exported only through the bake). */
+  decalCount: () => Decals.forBake(garmentData()).length,
   restore(s) {
     if (!s || !Array.isArray(s.mats)) return;
     Object.assign(M, { mats: structuredClone(s.mats).map(norm), sel: s.sel, assign: structuredClone(s.assign || {}), nextId: s.nextId || s.mats.length + 1,
       bake: s.bake ? structuredClone(s.bake) : null, bakeErr: '' });
     if (s.harmony && HARMONIES[s.harmony]) $('mt-harmony').value = s.harmony;
     if (s.base) $('mt-base').value = s.base;
+    Decals.restore(s.decals);
     renderPreview();
     changed();
   },

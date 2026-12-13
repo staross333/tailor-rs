@@ -612,9 +612,10 @@ impl PyGarmentSet {
     }
 
     /// Game topology (quad planes) of the patterns at `spacing_cm`, bound to this set's simulation meshes. The seam
-    /// directions come from the arranged positions when the set is arranged.
-    #[pyo3(signature = (spacing_cm=2.5))]
-    fn retopo(&self, py: Python<'_>, spacing_cm: f32) -> PyResult<PyRetopo> {
+    /// directions come from the arranged positions when the set is arranged. `pieces`: optional target edge per piece,
+    /// `pieces[garment][piece] = (hx, hy)` cm along pattern x / y (default `spacing_cm` both ways).
+    #[pyo3(signature = (spacing_cm=2.5, pieces=None))]
+    fn retopo(&self, py: Python<'_>, spacing_cm: f32, pieces: Option<Vec<Vec<(f32, f32)>>>) -> PyResult<PyRetopo> {
         let t0 = std::time::Instant::now();
         let gs = &self.gs;
         let arranged = self.arranged;
@@ -622,12 +623,13 @@ impl PyGarmentSet {
             let mut quads = Vec::new();
             let mut binds = Vec::new();
             let mut off = 0u32;
-            for g in gs {
+            for (gi, g) in gs.iter().enumerate() {
+                let r = pieces.as_ref().and_then(|p| p.get(gi)).map(|v| v.as_slice());
                 let q = if arranged {
                     let mut pl = tailor_garment::sim_placer(g);
-                    tailor_garment::build_quadplanes(&g.pattern, spacing_cm, Some(&mut pl))?
+                    tailor_garment::build_quadplanes_res(&g.pattern, spacing_cm, r, Some(&mut pl))?
                 } else {
-                    tailor_garment::build_quadplanes(&g.pattern, spacing_cm, None)?
+                    tailor_garment::build_quadplanes_res(&g.pattern, spacing_cm, r, None)?
                 };
                 binds.push(tailor_garment::bind_retopo(&q, g, off));
                 off += g.pos.len() as u32;
@@ -640,6 +642,142 @@ impl PyGarmentSet {
             ids: self.gs.iter().map(|g| g.id.clone()).collect(),
             sim_vertices: self.gs.iter().map(|g| g.pos.len()).sum(),
             gs: quads,
+            binds,
+            spacing: spacing_cm,
+            build_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Game topology given as arrays (made in Python, e.g. `toile.bodytopo`: the body's own quads under the cloth).
+    /// Vertices grouped by garment, then by piece; quads grouped the same way. `pat` (M,2) pattern cm in the piece of
+    /// the vertex, `piece` (M,) garment-local piece, `garment` (M,), `quads` (Q,4) global (CCW in pattern space),
+    /// `patch` (Q,) garment-local, `seams` (S,2) global welded pairs (same garment), `loc_idx`/`loc_bary` (M,3) the
+    /// locator (global simulation vertices). `spacing_cm`: mean edge (the game cloth's collision size).
+    #[pyo3(signature = (pat, piece, garment, quads, patch, seams, loc_idx, loc_bary, spacing_cm, log=""))]
+    #[allow(clippy::too_many_arguments)]
+    fn retopo_from_arrays(
+        &self,
+        pat: PyArrayLike2<'_, f32, AllowTypeChange>,
+        piece: PyArrayLike1<'_, u32, AllowTypeChange>,
+        garment: PyArrayLike1<'_, u32, AllowTypeChange>,
+        quads: PyArrayLike2<'_, u32, AllowTypeChange>,
+        patch: PyArrayLike1<'_, u32, AllowTypeChange>,
+        seams: PyArrayLike2<'_, u32, AllowTypeChange>,
+        loc_idx: PyArrayLike2<'_, u32, AllowTypeChange>,
+        loc_bary: PyArrayLike2<'_, f32, AllowTypeChange>,
+        spacing_cm: f32,
+        log: &str,
+    ) -> PyResult<PyRetopo> {
+        use tailor_geom::glam::Vec2;
+        let t0 = std::time::Instant::now();
+        let (pat, piece, garment) = (pat.as_array(), piece.as_array(), garment.as_array());
+        let (quads, patch, seams) = (quads.as_array(), patch.as_array(), seams.as_array());
+        let (li, lb) = (loc_idx.as_array(), loc_bary.as_array());
+        let m = pat.nrows();
+        if pat.ncols() != 2 || piece.len() != m || garment.len() != m || li.nrows() != m || lb.nrows() != m
+            || li.ncols() != 3 || lb.ncols() != 3 || quads.ncols() != 4 || patch.len() != quads.nrows()
+            || (seams.nrows() > 0 && seams.ncols() != 2)
+        {
+            return Err(PyValueError::new_err("retopo_from_arrays: inconsistent array shapes"));
+        }
+        let sim_n: usize = self.gs.iter().map(|g| g.pos.len()).sum();
+        if li.iter().any(|&i| i as usize >= sim_n) {
+            return Err(PyValueError::new_err("retopo_from_arrays: locator index out of range"));
+        }
+        let ng = self.gs.len();
+        // vertex range per garment (contiguous, in order)
+        let mut vr = vec![(0usize, 0usize); ng];
+        let mut start = 0usize;
+        for (gi, r) in vr.iter_mut().enumerate() {
+            let mut end = start;
+            while end < m && garment[end] as usize == gi {
+                end += 1;
+            }
+            *r = (start, end);
+            start = end;
+        }
+        if start != m {
+            return Err(PyValueError::new_err("retopo_from_arrays: vertices must be grouped by garment, in order"));
+        }
+        let mut out_g = Vec::with_capacity(ng);
+        let mut binds = Vec::with_capacity(ng);
+        for (gi, (src, &(v0, v1))) in self.gs.iter().zip(&vr).enumerate() {
+            let np = src.piece_names.len();
+            let local = |i: u32| -> PyResult<u32> {
+                let i = i as usize;
+                if i < v0 || i >= v1 {
+                    return Err(PyValueError::new_err(format!("retopo_from_arrays: vertex {i} not in garment {gi}")));
+                }
+                Ok((i - v0) as u32)
+            };
+            let mut q = tailor_garment::QuadGarment {
+                name: src.name.clone(),
+                id: src.id.clone(),
+                piece_names: src.piece_names.clone(),
+                pat: (v0..v1).map(|v| Vec2::new(pat[[v, 0]], pat[[v, 1]])).collect(),
+                piece: (v0..v1).map(|v| piece[v]).collect(),
+                quads: vec![],
+                quad_patch: vec![],
+                tris: vec![],
+                seams: vec![],
+                seam_labels: vec![],
+                pieces: vec![],
+                patch_count: 0,
+                log: log.to_string(),
+            };
+            if q.piece.iter().any(|&p| p as usize >= np) {
+                return Err(PyValueError::new_err(format!("retopo_from_arrays: piece out of range in garment {gi}")));
+            }
+            for (k, row) in quads.rows().into_iter().enumerate() {
+                if (row[0] as usize) < v0 || (row[0] as usize) >= v1 {
+                    continue;
+                }
+                let c = [local(row[0])?, local(row[1])?, local(row[2])?, local(row[3])?];
+                q.tris.extend_from_slice(&[c[0], c[1], c[2], c[0], c[2], c[3]]);
+                q.quads.push(c);
+                q.quad_patch.push(patch[k]);
+            }
+            for row in seams.rows() {
+                if (row[0] as usize) >= v0 && (row[0] as usize) < v1 {
+                    q.seams.push([local(row[0])?, local(row[1])?]);
+                    q.seam_labels.push("body".into());
+                }
+            }
+            let mut patches = std::collections::BTreeSet::new();
+            for p in 0..np as u32 {
+                let pv = q.piece.iter().filter(|&&x| x == p).count();
+                let mut pp = std::collections::BTreeSet::new();
+                let mut pq = 0;
+                for (qq, &pa) in q.quads.iter().zip(&q.quad_patch) {
+                    if q.piece[qq[0] as usize] == p {
+                        pq += 1;
+                        pp.insert(pa);
+                    }
+                }
+                patches.extend(pp.iter().copied());
+                q.pieces.push(tailor_garment::QuadPieceInfo {
+                    id: src.piece_names[p as usize].clone(),
+                    vertices: pv,
+                    quads: pq,
+                    patches: pp.len(),
+                    symmetric: false,
+                    fallback: 0,
+                    invalid: 0,
+                });
+            }
+            q.patch_count = patches.iter().next_back().map_or(0, |&x| x as usize + 1);
+            binds.push(tailor_garment::Binding {
+                verts: (v0..v1).map(|v| [li[[v, 0]], li[[v, 1]], li[[v, 2]]]).collect(),
+                bary: (v0..v1).map(|v| [lb[[v, 0]], lb[[v, 1]], lb[[v, 2]]]).collect(),
+                clamped: 0,
+                unbound: 0,
+            });
+            out_g.push(q);
+        }
+        Ok(PyRetopo {
+            ids: self.gs.iter().map(|g| g.id.clone()).collect(),
+            sim_vertices: sim_n,
+            gs: out_g,
             binds,
             spacing: spacing_cm,
             build_ms: t0.elapsed().as_secs_f64() * 1000.0,

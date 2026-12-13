@@ -1,6 +1,6 @@
-"""Run by Blender (not by the server):  blender -b --factory-startup [Character.blend] --python blender_export.py -- <data.npz> <out.blend>
+"""Run by Blender (not by the server):  blender -b --factory-startup [base.blend] --python blender_export.py -- <data.npz> <out.blend>
 
-With a base file (somax-char's jobs/<id>/export/Character.blend, opened first) its textured LOD0, eyes, hair, skeleton and
+With a base file (somax-char's jobs/<id>/export/*.blend, opened first) its textured LOD0, eyes, hair, skeleton and
 clip actions are kept (LOD1/2 dropped unless asked), the garments are skinned to its skeleton and the textures packed.
 Without one, the body and rig are rebuilt from the package as below.
 
@@ -259,7 +259,7 @@ def bake_shape_keys(ob, frames):
 
 
 def use_base(meta, hide, names):
-    """somax-char's Character.blend is the open file: keep its LOD0 (cut under the clothes when asked), eyes, hair,
+    """somax-char's .blend of the job is the open file: keep its LOD0 (cut under the clothes when asked), eyes, hair,
     textures and skeleton; drop LOD1/LOD2 unless kept, and every character mesh when the body is off. Returns the
     skeleton object. LOD0 = the package's mid mesh, same vertex order, so `hide` indexes its vertices."""
     import bmesh

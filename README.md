@@ -122,6 +122,11 @@ to clear, shift-click for the whole garment). Palettes come from colour harmonie
 analogous, triadic, split complementary, tetradic, monochromatic) or fixed sets. The fills show in 2D and on the 3D
 cloth and are kept in the browser (localStorage) and in the open project.
 
+**Decals** (Material tab): the images of `data/decals` (.png / .jpg / .webp; `TOILE_DECALS` = another folder). Pick one and
+click a piece to print it there, then drag / resize / turn it in the pattern view. A decal belongs to one piece and is cut at
+its outline. The pattern view shows a plain overlay; **Bake textures** prints the decals into the colour atlas (under the
+fabric's weave and normal map), which the 3D view, the game mesh and the export use. Without a bake they are not exported.
+
 The 3D view of both tabs shows what gets exported: with the game mesh selected in the Export tab, it is the retopo
 quad mesh (Retopo tab size) in the material colours, with the body cut under the clothes once it is skinned. With the
 simulation mesh selected, it is the simulation cloth.
@@ -134,7 +139,7 @@ garment (game quads or simulation triangles, drape on the A-pose, pattern UVs wi
 material per colour), the body (optionally cut under the clothes when the game mesh is skinned), an armature from the bind
 matrices with the skin weights (Retopo skin for the game mesh when available, else the body weights under the cloth), and
 an animation clip as an action; the cloth either follows the rig or plays the recorded simulation (absolute shape keys).
-When the job has somax-char's own export (`jobs/<id>/export/Character.blend`), that file is the base (option on by
+When the job has somax-char's own export (`jobs/<id>/export/*.blend`), that file is the base (option on by
 default): its textured LOD0 (the package's `mid` mesh, same vertex order), eyes, hair, skeleton and clip actions are kept,
 LOD1/LOD2 dropped unless asked, the garments skinned to its skeleton and the textures packed into the new file.
 Needs a drape (Tailor tab, Simulate). Check: `python tests/export_blend.py [job] [clip]` (posed body in Blender = LBS to

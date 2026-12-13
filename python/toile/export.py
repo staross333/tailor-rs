@@ -215,9 +215,10 @@ def gather(w, opts: dict, nearest_vertex, get_entry, get_clip, build_cached) -> 
     sk = getattr(w, "skin", None)
     mesh_kind = opts.get("mesh", "game")
     if mesh_kind == "game":
-        spacing = float(opts.get("retopo_spacing", 2.5))
-        skin_ok = sk is not None and sk["rec"] is r and r is not None and abs(sk["retopo_spacing"] - spacing) < 1e-3
-        rt = sk["rt"] if skin_ok else rt_mod.build(gs, spacing)
+        sp = rt_mod.spec(opts, gs)
+        # the skin's game mesh when it was made from the same settings (the key leaves out what body pieces ignore)
+        skin_ok = sk is not None and sk["rec"] is r and r is not None and sk.get("key") == sp["key"]
+        rt = sk["rt"] if skin_ok else rt_mod.build(gs, sp, drape, pkg, nearest_vertex, helper_pieces(gs.garment_info()))
         idx, bary = rt.locator()
         idx, bary = np.asarray(idx, np.int64), np.asarray(bary, np.float32)
         tris = np.asarray(rt.tris(), np.int64)
@@ -309,14 +310,14 @@ def gather(w, opts: dict, nearest_vertex, get_entry, get_clip, build_cached) -> 
     meta.update({"mesh": mesh_kind, "corners": corners, "materials": mats})
 
     # ---- body + rig
-    # base = somax-char's Character.blend: its LOD0 (= the package mesh, same vertex order), textures, eyes, hair and
+    # base = somax-char's own .blend of the job: its LOD0 (= the package mesh, same vertex order), textures, eyes, hair and
     # skeleton (= the package joints and bind) are kept; Blender opens it and adds the garments
     base = None
     if opts.get("base", True):
         from . import soma_io
         base = soma_io.character_blend(w.job)
         if base is None:
-            meta["warnings"].append("no export/Character.blend in the job: body rebuilt without textures, eyes or hair")
+            meta["warnings"].append("no .blend in the export folder of the job: body rebuilt without textures, eyes or hair")
     if base is not None:
         meta["base_blend"] = base
         meta["keep_lods"] = bool(opts.get("keep_lods", False))

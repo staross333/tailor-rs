@@ -90,7 +90,7 @@ def load_body(job_id: str, lod: str = "mid", root: str | None = None) -> dict:
         raise ValueError("bad job id")
     pkg = os.path.join(root or jobs_root(), job_id, "fit", "package.npz")
     with np.load(pkg, allow_pickle=False) as z:
-        verts = np.ascontiguousarray(z[f"{lod}_verts"], dtype=np.float32)
+        verts = np.ascontiguousarray(_rest_verts(z, lod), dtype=np.float32)
         fvi = np.ascontiguousarray(z[f"{lod}_fvi"]).ravel()
         fvc = np.ascontiguousarray(z[f"{lod}_fvc"]).ravel()
         joint_names = [str(s) for s in z["joint_names"]]
@@ -104,6 +104,13 @@ def load_body(job_id: str, lod: str = "mid", root: str | None = None) -> dict:
     }
 
 
+def _rest_verts(z, lod: str) -> np.ndarray:
+    """The rest mesh: the corrected A-pose (`apose_{lod}_verts`: arms in an A, near-straight elbows, upright back and
+    neck) when the package has it, else SOMA's own bind pose (packages written before somax-char added it)."""
+    k = f"apose_{lod}_verts"
+    return z[k] if k in z.files else z[f"{lod}_verts"]
+
+
 # ------------------------------------------------------------------------------------------------ M1: skinning
 
 def _check_job(job_id: str) -> None:
@@ -113,34 +120,51 @@ def _check_job(job_id: str) -> None:
 
 def load_package(job_id: str, lod: str = "mid", root: str | None = None) -> dict:
     """Everything the Rust `Body` needs: rest verts (V,3) f32, tris (T,3) u32, joint_names, parents,
-    dense weights (V,J) f32, bind_world (J,4,4) f32 (column vectors, metres, Y-up, +Z forward, left = +x)."""
+    dense weights (V,J) f32, bind_world (J,4,4) f32 (column vectors, metres, Y-up, +Z forward, left = +x).
+
+    Rest = the A-pose of the package when it has one (`apose_*`): `verts` = apose verts, `bind_world` = apose bind
+    (the bind of everything here: skinning, garments, exports; same as somax-char's FBX/GLB/.blend). `soma_bind_world`
+    = SOMA's original bind, on which the clips are defined (forward kinematics only)."""
     _check_job(job_id)
     pkg = os.path.join(root or jobs_root(), job_id, "fit", "package.npz")
     with np.load(pkg, allow_pickle=False) as z:
-        verts = np.ascontiguousarray(z[f"{lod}_verts"], dtype=np.float32)
+        verts = np.ascontiguousarray(_rest_verts(z, lod), dtype=np.float32)
         fvi = np.ascontiguousarray(z[f"{lod}_fvi"]).ravel()
         fvc = np.ascontiguousarray(z[f"{lod}_fvc"]).ravel()
         weights = np.ascontiguousarray(z[f"{lod}_weights"], dtype=np.float32)
         joint_names = [str(s) for s in z["joint_names"]]
         parents = np.asarray(z["parents"], dtype=np.int32)
-        bind_world = np.ascontiguousarray(z["bind_world"], dtype=np.float32)
+        soma_bind = np.ascontiguousarray(z["bind_world"], dtype=np.float32)
+        apose = "apose_bind_world" in z.files and f"apose_{lod}_verts" in z.files
+        bind_world = np.ascontiguousarray(z["apose_bind_world"], dtype=np.float32) if apose else soma_bind
     tris = tailor_rs.triangulate_polys(fvi, fvc).reshape(-1, 3)
+    # the 4-sided polygons as they are (SOMA is all quads): the body topology option of the game mesh (bodytopo.py)
+    starts = np.concatenate([[0], np.cumsum(fvc)[:-1]])
+    q4 = starts[fvc == 4]
+    quads = np.ascontiguousarray(fvi[q4[:, None] + np.arange(4)[None, :]], dtype=np.int64)
     return {
         "verts": verts,
         "tris": tris,
+        "quads": quads,
         "joint_names": joint_names,
         "parents": parents,
         "weights": weights,
         "bind_world": bind_world,
+        "soma_bind_world": soma_bind,
+        "apose": apose,
     }
 
 
 def character_blend(job_id: str, root: str | None = None) -> str | None:
-    """somax-char's own export of the job (jobs/<id>/export/Character.blend: LOD0..2 with textures, eyes, hair, skeleton,
-    clip actions), None when the job has none. Its LOD0 is the package's `mid` mesh, vertex for vertex."""
+    """somax-char's own export of the job (jobs/<id>/export/*.blend: LOD0..2 with textures, eyes, hair, skeleton,
+    clip actions), None when the job has none. Its LOD0 is the package's `mid` mesh, vertex for vertex.
+    The file is named after the character (older exports: Character.blend); the newest one when there are several."""
     _check_job(job_id)
-    p = os.path.join(root or jobs_root(), job_id, "export", "Character.blend")
-    return p if os.path.isfile(p) else None
+    folder = os.path.join(root or jobs_root(), job_id, "export")
+    if not os.path.isdir(folder):
+        return None
+    files = [os.path.join(folder, n) for n in os.listdir(folder) if n.lower().endswith(".blend")]
+    return max((p for p in files if os.path.isfile(p)), key=os.path.getmtime, default=None)
 
 
 def make_body(pkg: dict):
@@ -177,14 +201,15 @@ def list_clips(folder: str | None = None) -> list[str]:
 
 def load_clip(job_id: str, clip: str, in_place: bool = False, fps: int = 30, pkg: dict | None = None):
     """Skinning matrices (F,J,4,4) f32 = joint world @ inverse(bind_world) (column vectors) and the clip fps.
-    `pkg` = an already loaded load_package() dict (saves reading the npz again)."""
+    The clip's forward kinematics run on SOMA's bind (what the clips are defined on); the joint world transforms are
+    the same under the A-pose bind, only the inverse bind changes. `pkg` = an already loaded load_package() dict."""
     if pkg is None:
         pkg = load_package(job_id)
     if clip not in list_clips():
         raise ValueError(f"unknown clip {clip!r}")
-    bw = pkg["bind_world"].astype(np.float64)
     world, out_fps = _anim_bvh().clip_world(
-        os.path.join(anim_dir(), clip + ".bvh"), bw, pkg["joint_names"], fps=fps, in_place=in_place
+        os.path.join(anim_dir(), clip + ".bvh"), pkg["soma_bind_world"].astype(np.float64), pkg["joint_names"],
+        fps=fps, in_place=in_place
     )
-    skin = world @ np.linalg.inv(bw)[None]
+    skin = world @ np.linalg.inv(pkg["bind_world"].astype(np.float64))[None]
     return np.ascontiguousarray(skin, dtype=np.float32), float(out_fps)

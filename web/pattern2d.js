@@ -92,7 +92,12 @@ export class PatternView {
     this.seamEls = new Map();   // hover can fire before the first _render
     this._seamData = {};
     this.fills = {};            // {garment key: {piece number: css colour}} (Material tab)
-    this.onPick = null;         // (garment key, piece number, event) on a click on a piece while picking
+    this.decals = [];           // see setDecals (Material tab)
+    this.selDecal = null;       // id of the decal with the frame and handles
+    this.placing = false;       // the next click places a decal: the ones already there do not catch it
+    this.onDecal = null;        // (decal id, {x, y, w, rot, key, piece}) after a decal was dragged
+    this.onDecalSelect = null;  // (decal id) on a click on a decal
+    this.onPick = null;         // (garment key, piece number, event, [x, y] pattern cm) on a click on a piece while picking
     this.onEdit = null;         // (garment key, piece id, edit record or null) after a shape edit (edit mode)
     this.onUndo = null;         // Ctrl+Z in edit mode
     this.onSelect = null;       // (garment key, piece id) | (null) when the edit selection changes
@@ -113,6 +118,11 @@ export class PatternView {
     this.content = el('g', {}, this.world);
     this.handleG = el('g', { class: 'pat-handles' }, this.svg);   // screen space: constant handle size
     this.handles = new Map();   // piece key 'gi|pieceNo' -> [{el, x, y}] (world coordinates)
+    this.gearG = el('g', { class: 'pat-gears' }, this.svg);       // screen space: per piece settings buttons
+    this.decalG = el('g', {}, this.svg);                          // screen space: frame + handles of the selected decal
+    this.gears = [];            // [{el, x, y}] (world coordinates)
+    this.onGear = null;         // (garment key, source piece id, event) on a click on a piece's gear (gears option on)
+    this.gearMarks = {};        // {garment key: {source piece id: true}}: pieces with their own settings (gear lit)
     this.hud = el('g', { class: 'pat-hud' }, this.svg);
     this.scaleLine = el('line', { stroke: '#e6e8ec', 'stroke-width': 2 }, this.hud);
     this.scaleTickA = el('line', { stroke: '#e6e8ec', 'stroke-width': 2 }, this.hud);
@@ -125,7 +135,7 @@ export class PatternView {
     container.appendChild(this.tip);
 
     this.k = 4; this.px = 20; this.py = 20;
-    this.opts = { edges: true, seams: true, grid: true, mesh: false, retopo: false };
+    this.opts = { edges: true, seams: true, grid: true, mesh: false, retopo: false, gears: false };
     this.garments = [];
     this.userMoved = false;
     this.lastKey = '';
@@ -159,10 +169,84 @@ export class PatternView {
     if (this.opts.retopo) this._render();
   }
 
+  /** Lit gears: {garment key: {source piece id: true}} (pieces with settings of their own). */
+  setGearMarks(marks) {
+    this.gearMarks = marks || {};
+    if (this.opts.gears) this._render();
+  }
+
   /** Piece fills: {garment key: {piece number (outline order): css colour | {color, tex: tile image url, size: tile cm}}}. */
   setFills(fills) {
     this.fills = fills || {};
     this._render();
+  }
+
+  /** Decals: [{id, url, key: garment key, piece: piece number, x, y: centre (pattern cm), w (cm), ar: height / width, rot
+   *  (degrees counterclockwise), opacity, flip}], in paint order, cut at the piece outline; sel = id with the handles. */
+  setDecals(list, sel) {
+    this.decals = list || [];
+    this.selDecal = sel ?? null;
+    this._render();
+  }
+
+  _decalTransform(d, ax, ay) {
+    return `translate(${(ax + d.x).toFixed(3)} ${(ay - d.y).toFixed(3)}) rotate(${(-d.rot).toFixed(2)}) scale(${d.flip ? -d.w : d.w} ${d.w})`;
+  }
+
+  /** Piece the decal is on (an entry of this.pieces), or null. */
+  _decalPiece(d) {
+    for (const info of this.pieces.values()) if (info.ctx.g.key === d.key && info.pieceNo === d.piece) return info;
+    return null;
+  }
+
+  /** Frame, corner (size) and knob (rotation) handles of the selected decal, at its place on the screen. */
+  _decalFrame() {
+    const G = this.decalG;
+    while (G.firstChild) G.removeChild(G.firstChild);
+    const d = this.selDecal == null || !this.pieces ? null : this.decals.find((x) => x.id === this.selDecal);
+    const info = d && this._decalPiece(d);
+    if (!info) return;
+    const cx = this.px + this.k * (info.ax + d.x), cy = this.py + this.k * (info.ay - d.y);
+    const g = el('g', { transform: `translate(${cx.toFixed(1)} ${cy.toFixed(1)}) rotate(${(-d.rot).toFixed(2)})` }, G);
+    const w = this.k * d.w / 2, h = w * d.ar;
+    el('path', { class: 'pat-dframe', d: `M${-w} ${-h}H${w}V${h}H${-w}ZM0 ${-h}V${-h - 22}` }, g);
+    for (const [x, y] of [[-w, -h], [w, -h], [w, h], [-w, h]]) el('rect', { class: 'pat-dh', 'data-dh': 'size', x: x - 5, y: y - 5, width: 10, height: 10 }, g);
+    el('circle', { class: 'pat-dh rot', 'data-dh': 'rot', cx: 0, cy: -h - 22, r: 6 }, g);
+  }
+
+  /** Drags a decal: d = the drag state {decal, start (its values), mode: 'move' | 'size' | 'rot', w0: world point}. */
+  _dragDecal(d, ev) {
+    const c = d.decal, s = d.start, info = this._decalPiece(c);
+    if (!info) return;
+    const w = this._world(ev), C = [info.ax + s.x, info.ay - s.y];
+    if (d.mode === 'move') {
+      c.x = s.x + w[0] - d.w0[0]; c.y = s.y - (w[1] - d.w0[1]);
+    } else if (d.mode === 'size') {
+      const r0 = Math.hypot(d.w0[0] - C[0], d.w0[1] - C[1]), r = Math.hypot(w[0] - C[0], w[1] - C[1]);
+      c.w = Math.min(300, Math.max(0.5, s.w * r / Math.max(r0, 1e-6)));
+    } else {
+      let a = Math.atan2(C[1] - w[1], w[0] - C[0]) * 180 / Math.PI - 90;
+      if (ev.shiftKey) a = Math.round(a / 15) * 15;
+      c.rot = ((a + 540) % 360) - 180;
+    }
+    const node = info.node.querySelector(`[data-decal="${c.id}"]`);
+    if (node) node.setAttribute('transform', this._decalTransform(c, info.ax, info.ay));
+    this._decalFrame();
+  }
+
+  /** End of a decal drag: a decal dropped on another piece (the pointer is over it, not over its own) moves there. */
+  _dropDecal(d, ev) {
+    const c = d.decal, p = { x: c.x, y: c.y, w: c.w, rot: c.rot, key: c.key, piece: c.piece };
+    const own = this._decalPiece(c);
+    if (d.mode === 'move' && own) {
+      const under = document.elementsFromPoint(ev.clientX, ev.clientY).filter((e) => e.classList.contains('pat-fill'))
+        .map((e) => [...this.pieces.values()].find((i) => i.node === e.parentNode)).filter(Boolean);
+      if (under.length && !under.includes(own)) {
+        const to = under[0];
+        Object.assign(p, { key: to.ctx.g.key, piece: to.pieceNo, x: own.ax + c.x - to.ax, y: c.y - own.ay + to.ay });
+      }
+    }
+    this.onDecal?.(c.id, p);
   }
 
   /** id of an SVG pattern repeating the tile image `url` every `size` cm (world units, y up like the pieces). */
@@ -247,7 +331,9 @@ export class PatternView {
     const c = this.content;
     while (c.firstChild) c.removeChild(c.firstChild);
     while (this.handleG.firstChild) this.handleG.removeChild(this.handleG.firstChild);
+    while (this.gearG.firstChild) this.gearG.removeChild(this.gearG.firstChild);
     this.handles = new Map();
+    this.gears = [];
     this.pieces = new Map();
     this.seamEls = new Map();
     this._seamData = {};
@@ -295,6 +381,18 @@ export class PatternView {
         points, fill: `url(#${this._fabricPattern(mat.tex, mat.size)})`, stroke: 'none', 'pointer-events': 'none',
         style: 'mix-blend-mode:multiply',
       }, pg);
+    }
+    const decals = this.decals.filter((d) => d.key === g.key && d.piece === pieceNo);
+    if (decals.length) {
+      const id = `pat-clip-${gi}-${pieceNo}`;
+      el('polygon', { points }, el('clipPath', { id }, pg));
+      const dg = el('g', { 'clip-path': `url(#${id})` }, pg);
+      for (const d of decals) {
+        el('image', {
+          href: d.url, x: -0.5, y: -d.ar / 2, width: 1, height: d.ar, preserveAspectRatio: 'none', opacity: d.opacity, class: 'pat-decal',
+          'data-decal': d.id, transform: this._decalTransform(d, ax, ay),
+        }, dg);
+      }
     }
     const mesh = !preview && this.opts.mesh && this.meshes ? this.meshes[g.key] : null;
     if (mesh && mesh.byPiece[pieceNo]) {
@@ -391,6 +489,19 @@ export class PatternView {
     const pe = g.edits && g.edits[p.mirror_of || p.id];
     nm.textContent = p.name + (p.mirror_of ? ' (mirror)' : '') + (pe ? ' *' : '');
     if (editable) this._drawHandles(info, p);
+    if (!preview && this.opts.gears && this.onGear) {
+      // settings button at the top right corner of the piece (a mirror shares its source's settings)
+      const src = p.mirror_of || p.id, lit = !!(this.gearMarks[g.key] && this.gearMarks[g.key][src]);
+      const gr = el('g', { class: 'pat-gear' + (lit ? ' lit' : ''), 'data-gear': g.key + '|' + src }, this.gearG);
+      el('circle', { r: 9 }, gr);
+      const tx = el('text', { 'text-anchor': 'middle', 'dominant-baseline': 'central' }, gr);
+      tx.textContent = '⚙';
+      const ti = el('title', {}, gr);
+      ti.textContent = `${p.name}: game mesh settings` + (p.mirror_of ? ` (shared with ${p.mirror_of})` : '') + (lit ? ' (own settings)' : '');
+      const gear = { el: gr, x: ax + b[2], y: ay - b[3] };
+      this.gears.push(gear);
+      this._placeGear(gear);
+    }
     return pg;
   }
 
@@ -417,6 +528,10 @@ export class PatternView {
       if (h.corner) { h.el.setAttribute('x', sx - HANDLE); h.el.setAttribute('y', sy - HANDLE); }
       else { h.el.setAttribute('cx', sx); h.el.setAttribute('cy', sy); }
     }
+  }
+
+  _placeGear(gr) {
+    gr.el.setAttribute('transform', `translate(${(this.px + this.k * gr.x - 4).toFixed(1)} ${(this.py + this.k * gr.y + 4).toFixed(1)})`);
   }
 
   _regSeam(key, node) {
@@ -602,6 +717,8 @@ export class PatternView {
     this.world.setAttribute('transform', `translate(${this.px} ${this.py}) scale(${this.k})`);
     this.svg.style.setProperty('--k', this.k);
     for (const list of this.handles.values()) this._placeHandles(list);
+    for (const gr of this.gears || []) this._placeGear(gr);
+    this._decalFrame();
     const r = this.svg.getBoundingClientRect();
     const x0 = 16, y0 = r.height - 20, len = 10 * this.k;
     this.scaleLine.setAttribute('x1', x0); this.scaleLine.setAttribute('x2', x0 + len);
@@ -627,6 +744,12 @@ export class PatternView {
     }, { passive: false });
     svg.addEventListener('pointerdown', (ev) => {
       if (ev.button !== 0) return;
+      const gear = ev.target.closest ? ev.target.closest('[data-gear]') : null;
+      if (gear && this.onGear) {
+        const a = gear.getAttribute('data-gear'), i = a.lastIndexOf('|');
+        this.onGear(a.slice(0, i), a.slice(i + 1), ev);
+        return;
+      }
       this._downTarget = ev.target;   // pointer capture retargets click / dblclick to the svg
       const pc =ev.target.closest ? ev.target.closest('[data-piece]') : null;
       const d = { x: ev.clientX, y: ev.clientY, px: this.px, py: this.py, piece: pc ? pc.getAttribute('data-piece') : null, moved: false };
@@ -645,6 +768,14 @@ export class PatternView {
             this._select({ gkey: ref.tg.g.key, id: ref.tg.id, k: -1 });
           }
         }
+      } else if (this.picking && !this.placing) {
+        const h = ev.target.closest('[data-dh]'), c = h ? null : ev.target.closest('[data-decal]');
+        const id = h ? this.selDecal : c ? +c.getAttribute('data-decal') : null;
+        const decal = id == null ? null : this.decals.find((x) => x.id === id);
+        if (decal) {
+          Object.assign(d, { decal, start: { ...decal }, mode: h ? h.getAttribute('data-dh') : 'move', w0: this._world(ev) });
+          if (this.selDecal !== id) { this.selDecal = id; this._decalFrame(); }
+        }
       }
       this.drag = d;
       svg.setPointerCapture(ev.pointerId);
@@ -655,6 +786,7 @@ export class PatternView {
         const sx = ev.clientX - d.x, sy = ev.clientY - d.y;
         if (!d.moved && Math.hypot(sx, sy) < 3) return;
         d.moved = true;
+        if (d.decal) { this._dragDecal(d, ev); return; }
         if (d.kind) {
           // screen delta -> pattern cm (y up); Shift keeps the dominant axis only; mirrors move their source mirrored
           let dx = sx / this.k, dy = -sy / this.k;
@@ -674,20 +806,26 @@ export class PatternView {
     const end = () => { this.drag = null; };
     svg.addEventListener('pointerup', (ev) => {
       const d = this.drag;
-      if (d && d.kind && d.moved && d.delta) {
+      if (d && d.decal) {
+        if (d.moved) this._dropDecal(d, ev);
+        this.onDecalSelect?.(d.decal.id);
+      } else if (d && d.kind && d.moved && d.delta) {
         this.tip.hidden = true;
         this._commit(d.ref.tg, this._moveEdit(d.ref.tg, d.set, d.delta));
       } else if (d && this.editing && !d.kind && !d.moved && this.sel) {
         this._select(null);   // a click on empty space / a piece body drops the selection
       } else if (d && this.picking && d.piece && this.onPick && !d.moved && Math.hypot(ev.clientX - d.x, ev.clientY - d.y) < 4) {
         // a click (moved < 4 px) on a piece while picking: fill it
-        const i = d.piece.lastIndexOf('|');
-        this.onPick(d.piece.slice(0, i), +d.piece.slice(i + 1), ev);
-      }
+        const i = d.piece.lastIndexOf('|'), key = d.piece.slice(0, i), no = +d.piece.slice(i + 1);
+        const info = this._decalPiece({ key, piece: no }), w = this._world(ev);
+        this.onPick(key, no, ev, info ? [w[0] - info.ax, info.ay - w[1]] : [0, 0]);
+      } else if (d && this.picking && !d.moved && this.selDecal != null) this.onDecalSelect?.(null);   // empty space: deselect
       end();
     });
     svg.addEventListener('pointercancel', () => {
-      if (this.drag && this.drag.kind && this.drag.moved) this._render();   // drop the preview
+      const d = this.drag;
+      if (d && d.decal) Object.assign(d.decal, d.start);
+      if (d && (d.kind || d.decal) && d.moved) this._render();   // drop the preview
       end();
     });
     svg.addEventListener('pointerleave', () => { if (!this.drag) this._hover(null); });

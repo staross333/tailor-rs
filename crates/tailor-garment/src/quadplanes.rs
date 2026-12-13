@@ -210,7 +210,11 @@ struct Face {
 
 struct Layout {
     piece: usize,
+    /// mean target edge (scores slivers)
     h: f32,
+    /// target edge along pattern x (segments labelled E / W) and along y (N / S)
+    hx: f32,
+    hy: f32,
     o: Outline,
     runs: Vec<(f32, i32)>,
     nodes: Vec<Node>,
@@ -269,9 +273,19 @@ impl QuadGarment {
 pub type Placer<'a> = &'a mut dyn FnMut(usize, Vec2) -> Vec3;
 
 // ------------------------------------------------------------------ entry
-pub fn build_quadplanes(pattern: &SGarment, spacing_cm: f32, mut placer: Option<Placer<'_>>) -> Result<QuadGarment, String> {
+pub fn build_quadplanes(pattern: &SGarment, spacing_cm: f32, placer: Option<Placer<'_>>) -> Result<QuadGarment, String> {
+    build_quadplanes_res(pattern, spacing_cm, None, placer)
+}
+
+/// [`build_quadplanes`] with a target edge per piece: `res[piece] = (hx, hy)` cm along pattern x and y (before the
+/// piece's `mesh_scale`); pieces past the end of `res` (or `None`) use `spacing_cm` both ways. Sewn edges still pair
+/// vertex to vertex: the coarser side of a seam gets the finer side's count.
+pub fn build_quadplanes_res(pattern: &SGarment, spacing_cm: f32, res: Option<&[(f32, f32)]>, mut placer: Option<Placer<'_>>) -> Result<QuadGarment, String> {
     if !(0.2..=20.0).contains(&spacing_cm) {
         return Err(format!("spacing {spacing_cm} cm out of range"));
+    }
+    if let Some(&(x, y)) = res.and_then(|r| r.iter().find(|(x, y)| !(0.2..=20.0).contains(x) || !(0.2..=20.0).contains(y))) {
+        return Err(format!("piece mesh size {x} x {y} cm out of range"));
     }
     let mut snap = pattern.clone();
     snap.sync_mirrors();
@@ -295,11 +309,14 @@ pub fn build_quadplanes(pattern: &SGarment, spacing_cm: f32, mut placer: Option<
     for (pi, sp) in snap.pieces.iter().enumerate() {
         let edges: Vec<Vec<Vec2>> = (0..sp.edge_count()).map(|k| sp.edge_polyline(k)).collect();
         let mesh_scale = if sp.mesh_scale > 0.0 { sp.mesh_scale.clamp(0.25, 4.0) } else { 1.0 };
-        let h = spacing_cm * if mesh_scale > 0.0 { mesh_scale } else { 1.0 };
+        let (bx, by) = res.and_then(|r| r.get(pi).copied()).unwrap_or((spacing_cm, spacing_cm));
+        let (hx, hy) = (bx * mesh_scale, by * mesh_scale);
         let o = Outline::new(&edges);
         let mut l = Layout {
             piece: pi,
-            h,
+            h: (hx * hy).sqrt(),
+            hx,
+            hy,
             symmetric: false,
             o,
             runs: vec![],
@@ -337,9 +354,11 @@ pub fn build_quadplanes(pattern: &SGarment, spacing_cm: f32, mut placer: Option<
     let mut seg_len: Vec<f32> = Vec::new();
     let mut counts: Vec<i32> = Vec::new();
     for l in layouts.iter_mut() {
-        let h = l.h;
+        let (hx, hy) = (l.hx, l.hy);
         for s in l.segs.iter_mut() {
             s.gid = seg_len.len();
+            // E / W segments run along x, N / S along y
+            let h = if s.label % 2 == 0 { hx } else { hy };
             s.count = i32::max(1, round_to_int(s.len / h));
             seg_len.push(s.len);
             counts.push(s.count);

@@ -23,7 +23,8 @@ Routes
     POST /api/export/reveal, /api/export/open       show an exported .blend in the file browser / open it in Blender
     (the export itself is the `export` command of /ws/sim: toile.export + blender_export.py)
     GET /api/fabrics, /api/fabric/{id}/{color|normal}.png   Material tab fabric tiles (toile.fabric)
-    POST /api/bake                                  {uv, tris, pid, materials, piece_materials, size} -> atlas bake by
+    GET /api/decals, /api/decal/{name}              Material tab decal images (data/decals, toile.decals)
+    POST /api/bake                                  {uv, tris, pid, materials, piece_materials, decals, size} -> atlas bake by
                                                     Blender (toile.bake + blender_bake.py): {id, size, transforms}
     GET /api/bake/{id}/{color|normal|rough}.png     the baked atlas
 
@@ -53,6 +54,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections import OrderedDict
 
 from typing import Optional
@@ -913,6 +915,7 @@ class SimWorker(threading.Thread):
                           "frames": len(r["frames"]), "done": r["done"]}
         if sk is not None:
             out["skin"] = {"game_vertices": int(len(sk["sk"]["dev"])), "retopo_spacing": sk["retopo_spacing"],
+                           "retopo_key": sk.get("key"),
                            "current": sk["rec"] is r}
         if g is not None:
             out["game"] = {"clip": g.clip, "in_place": g.in_place, "frame": g.f, **g.info()}
@@ -1010,7 +1013,7 @@ class SimWorker(threading.Thread):
                 self._stats()
                 self.msgs.append({"type": "rec", "state": "reset"})
             elif cmd == "skin":
-                self._skin(float(c.get("retopo_spacing", 2.5)))
+                self._skin(c)
             elif cmd == "game_start":
                 self._game_start(c)
             elif cmd == "game_params":
@@ -1181,24 +1184,27 @@ class SimWorker(threading.Thread):
         if r["k"] >= r["keys"] - 1:
             self._rec_finish(stopped=False)
 
-    def _skin(self, retopo_spacing: float):
-        """Skin the game mesh of this simulation's garments with the recording; the result is fetched over HTTP."""
+    def _skin(self, c: dict):
+        """Skin the game mesh of this simulation's garments with the recording; the result is fetched over HTTP.
+        c: the Retopo tab's game mesh fields (`retopo.spec`); body topology pieces are made on the recording's drape."""
         from . import retopo as rt_mod, skin as skin_mod
         r = self.rec
         if r is None or not r["done"] or not r["frames"]:
             raise ValueError("record a clip first (Animate tab)")
         t0 = time.perf_counter()
         gs, _ = build_cached(self.req)
-        rt = rt_mod.build(gs, retopo_spacing)
-        mats = get_clip(self.job, r["clip"], r["in_place"])["mats"]
         ent = get_entry(self.job)
         from .export import helper_pieces
+        sp = rt_mod.spec(c, gs)
+        rt = rt_mod.build(gs, sp, r["x0"], ent["pkg"], nearest_vertex, helper_pieces(gs.garment_info()))
+        mats = get_clip(self.job, r["clip"], r["in_place"])["mats"]
         sk = skin_mod.skin_retopo(rt, r["x0"], r["frames"], mats, ent["pkg"], nearest_vertex, ent["sdf8"], ent["body"],
                                   helper_pieces(gs.garment_info()))
-        self.skin = {"rt": rt, "sk": sk, "rec": r, "retopo_spacing": retopo_spacing}
+        retopo_spacing = rt.spacing_cm                  # body / mixed topology: its own (mean edge)
+        self.skin = {"rt": rt, "sk": sk, "rec": r, "retopo_spacing": retopo_spacing, "key": sp["key"]}
         token = _store_blob("skin", None)
         extra = {"token": token, "clip": r["clip"], "in_place": r["in_place"], "fps": r["fps"],
-                 "retopo_spacing": retopo_spacing, "ms": (time.perf_counter() - t0) * 1000}
+                 "retopo_spacing": retopo_spacing, "retopo_key": sp["key"], "ms": (time.perf_counter() - t0) * 1000}
         _store_blob("skin", skin_mod.payload(sk, extra), token)
         msg = json.loads(_skins[token][4:4 + struct.unpack("<I", _skins[token][:4])[0]])
         msg["type"] = "skin"
@@ -1428,7 +1434,29 @@ def m4check():
 
 # ------------------------------------------------------------------------------------------------ M6: retopo
 class RetopoReq(GarmentsReq):
-    retopo_spacing: float = 2.5     # cm, game mesh size (quad planes)
+    retopo_spacing: float = 2.5     # cm, base game mesh size (quad planes), per piece default
+    retopo_scale: float = 1.0       # x every piece's size
+    retopo_topo: str = "quad"       # default: quad (quad planes on the flat pieces) | body (the body's quads under the cloth)
+    retopo_pieces: list = []        # per garment: {piece id: {topo, size, rx, ry}} (`toile.retopo.spec`)
+
+
+def _drape_for(req: GarmentsReq, n: int):
+    """The drape on the rest pose of the newest simulation of these garments: its recording's start (what the skin and
+    the export use), else the live cloth when it is on the rest pose. None: not simulated."""
+    key = _req_key(req)
+    for w in reversed(list(_workers)):
+        wr = getattr(w, "req", None)
+        if wr is None or w.sim is None or _req_key(wr) != key:
+            continue
+        r = w.rec
+        if r is not None:
+            return r["x0"]
+        fr = w.latest
+        if fr is not None:
+            head, cnt = struct.unpack("<II", fr[1][:8])
+            if not head & 0xC0000000 and cnt == n:      # not a recorded / game frame
+                return np.frombuffer(fr[1], dtype="<f4", count=n * 3, offset=8).reshape(n, 3)
+    return None
 
 
 @app.post("/api/retopo")
@@ -1439,10 +1467,21 @@ def retopo_route(req: RetopoReq):
     base = GarmentsReq(job=req.job, garments=req.garments, spacing=req.spacing, style=req.style, layering=req.layering, figure=req.figure)
     gs, meta = build_cached(base)
     try:
-        rt = rt_mod.build(gs, req.retopo_spacing)
+        sp = rt_mod.spec(req.model_dump(), gs)
+        if "body" in sp["topo"]:
+            from .export import helper_pieces
+            rt = rt_mod.build(gs, sp, _drape_for(base, gs.vertex_count), get_entry(req.job)["pkg"],
+                              nearest_vertex, helper_pieces(gs.garment_info()))
+        else:
+            rt = rt_mod.build(gs, sp)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    return Response(rt_mod.payload(rt, {"sim_vertices": gs.vertex_count, "spacing": req.spacing}), media_type="application/octet-stream")
+    except Exception as e:                       # shown in the Retopo tab instead of a bare 500
+        traceback.print_exc()
+        raise HTTPException(500, f"game mesh failed: {type(e).__name__}: {e}")
+    return Response(rt_mod.payload(rt, {"sim_vertices": gs.vertex_count, "spacing": req.spacing, "retopo_key": sp["key"],
+                                        "body_pieces": "body" in sp["topo"], "piece_topo": sp["topo"]}),
+                    media_type="application/octet-stream")
 
 
 _skins: dict[str, bytes] = {}
@@ -1535,9 +1574,24 @@ def fabric_png(fid: str, kind: str):
     return Response(fabric.png_bytes(fid, kind), media_type="image/png", headers=_PNG_CACHE)
 
 
+@app.get("/api/decals")
+def decals_list():
+    from . import decals
+    return {"decals": decals.names(), "dir": decals.DECAL_DIR}
+
+
+@app.get("/api/decal/{name}")
+def decal_image(name: str):
+    from . import decals
+    path = decals.path_of(name)
+    if path is None:
+        raise HTTPException(404, "no such decal")
+    return FileResponse(path, headers={"Cache-Control": "no-cache"})
+
+
 @app.post("/api/bake")
 async def bake_post(request: Request):
-    """{uv, tris, pid, materials, piece_materials, size} -> {id, size, transforms, ...} once Blender has baked. The body
+    """{uv, tris, pid, materials, piece_materials, decals, size} -> {id, size, transforms, ...} once Blender has baked. The body
     (~0.5 MB of numbers) is parsed as plain JSON: validating it as a model takes seconds."""
     from . import bake as bake_mod
     from . import export as ex

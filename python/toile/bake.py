@@ -17,14 +17,15 @@ import time
 
 import numpy as np
 
-from . import fabric
+from . import decals, fabric
 from .config import toile_dir
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "blender_bake.py")
 DEFAULT_RGB = (0.62, 0.62, 0.60)          # pieces without a material (bake and export)
 SIZES = (512, 1024, 2048, 4096)
 KEEP = 12                                 # bakes kept on disk (oldest dropped)
-BAKE_VERSION = 1                          # part of the bake id: bump when blender_bake.py bakes differently
+BAKE_VERSION = 2                          # part of the bake id: bump when blender_bake.py bakes differently
+BLEED_CM = 3.5                            # fabric baked this far past each piece's outline (see add_bleed)
 KINDS = ("color", "normal", "rough")
 _lock = threading.Lock()                  # one bake at a time
 
@@ -65,6 +66,41 @@ def material_table(materials: list, piece_materials: list, n_pieces: int) -> tup
     return out, piece_mat
 
 
+def add_bleed(uv: np.ndarray, tris: np.ndarray, pid: np.ndarray, cm: float = BLEED_CM):
+    """A strip `cm` wide around the outline of every piece (same island, pattern coordinates continued outwards): the
+    baked fabric goes on past the edge, so a game mesh whose uvs reach a little outside a piece (the body topology's quads
+    across a seam) still finds that piece's fabric there, not the empty atlas. Returns (uv, tris, pid) extended."""
+    e = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    opp = np.concatenate([tris[:, 2], tris[:, 0], tris[:, 1]])
+    key = np.sort(e, 1)
+    _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    b = cnt[inv.ravel()] == 1
+    be, bo = e[b], opp[b]
+    if not len(be):
+        return uv, tris, pid
+    u = uv.astype(np.float64)
+    d = u[be[:, 1]] - u[be[:, 0]]
+    n = np.stack([d[:, 1], -d[:, 0]], 1)
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
+    flip = ((u[bo] - u[be[:, 0]]) * n).sum(1) > 0              # pointing at the triangle: turn outwards
+    n[flip] *= -1
+    acc = np.zeros_like(u)
+    np.add.at(acc, be[:, 0], n)
+    np.add.at(acc, be[:, 1], n)
+    bv = np.unique(be)
+    na = np.linalg.norm(acc[bv], axis=1)
+    dirs = acc[bv] / np.maximum(na, 1e-9)[:, None]
+    # mitre: |n1 + n2| / 2 = cos(half the turn) -> full width from both edges at a corner (capped at sharp ones)
+    cos = np.clip(na / 2, 0.5, 1.0)
+    new = (u[bv] + dirs * (cm / cos)[:, None]).astype(np.float32)
+    idx = np.full(len(uv), -1, np.int64)
+    idx[bv] = len(uv) + np.arange(len(bv))
+    a, c = be[:, 0], be[:, 1]
+    a2, c2 = idx[a], idx[c]
+    strip = np.concatenate([np.stack([a, c, c2], 1), np.stack([a, c2, a2], 1)]).astype(tris.dtype)
+    return (np.concatenate([uv, new]), np.concatenate([tris, strip]), np.concatenate([pid, pid[bv]]).astype(pid.dtype))
+
+
 def _prune() -> None:
     root = bakes_dir()
     try:
@@ -86,8 +122,8 @@ def _prune() -> None:
 
 def bake(blender: str, req: dict, timeout: float = 900) -> dict:
     """req: {uv: [x, y, ...] cm, tris: [...], pid: [...] global piece per vertex, materials: [{name, color (sRGB 0..1),
-    fabric, scale}], piece_materials: [index or null per global piece], size}. Returns {id, size, transforms, fit_err,
-    ms, cached}. Raises ValueError (bad input) / RuntimeError (Blender's output)."""
+    fabric, scale}], piece_materials: [index or null per global piece], decals: see decals.by_piece,
+    size}. Returns {id, size, transforms, fit_err, ms, cached}. Raises ValueError (bad input) / RuntimeError (Blender's output)."""
     uv = np.asarray(req.get("uv") or [], np.float32).reshape(-1, 2)
     tris = np.asarray(req.get("tris") or [], np.int32).reshape(-1, 3)
     pid = np.asarray(req.get("pid") or [], np.int32)
@@ -99,7 +135,12 @@ def bake(blender: str, req: dict, timeout: float = 900) -> dict:
     if size not in SIZES:
         raise ValueError(f"size must be one of {SIZES}")
     n_pieces = int(pid.max()) + 1
+    uv, tris, pid = add_bleed(uv, tris, pid)
     mats, piece_mat = material_table(req.get("materials"), req.get("piece_materials"), n_pieces)
+    # a piece with decals: its own copy of its material, with the decals printed on it
+    for p, ds in sorted(decals.by_piece(req.get("decals"), n_pieces).items()):
+        mats.append({**mats[piece_mat[p]], "decals": ds})
+        piece_mat[p] = len(mats) - 1
     meta = {"size": size, "pieces": n_pieces, "materials": mats, "margin": 0.004 * 2048 / size + 0.002,
             "margin_px": max(4, size // 128), "samples": 4, "version": BAKE_VERSION, "fabric_version": fabric.VERSION}
     h = hashlib.sha1()

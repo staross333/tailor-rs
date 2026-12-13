@@ -6,6 +6,7 @@ Material tab "Bake": the pattern pieces' fabric (tiled fabric texture x material
 - one material per page material (+ "Fabric" for the blank pieces): Principled with the fabric shade x colour as base
   colour and emission, the fabric normal map, its roughness;
 - the fabric tiles prefiltered to the atlas texel size (`prefiltered`: what a GPU mip level does);
+- decals: images printed over the colour at their place on the pattern (a piece with decals has its own material);
 - Cycles bakes EMIT (= the colour, no lighting), NORMAL (tangent space of the atlas) and ROUGHNESS into the atlas;
 - per piece, the affine map pattern cm -> atlas uv (exact: the packing moves / turns / scales whole islands), so any
   mesh of the same pieces (the game mesh of the export) gets its atlas UVs without baking again.
@@ -48,6 +49,7 @@ def make_material(m):
     rgb = list(srgb_to_linear(m["color"]))
     inp(bsdf, "Roughness").default_value = float(m.get("roughness", 0.8))
     inp(bsdf, "Emission Strength").default_value = 1.0
+    base = shade = None                               # sockets: the cloth's colour, the weave's shade (mean 1)
     if m.get("fabric"):
         uvn = nt.nodes.new("ShaderNodeUVMap")
         uvn.uv_map = "Fabric"
@@ -62,8 +64,13 @@ def make_material(m):
         mul.operation = "MULTIPLY"
         mul.inputs[1].default_value = [c * m["gain"] for c in rgb]
         nt.links.new(tc.outputs["Color"], mul.inputs[0])
-        nt.links.new(mul.outputs["Vector"], inp(bsdf, "Base Color"))
-        nt.links.new(mul.outputs["Vector"], inp(bsdf, "Emission Color", "Emission"))
+        base = mul.outputs["Vector"]
+        if m.get("decals"):
+            sh = nt.nodes.new("ShaderNodeVectorMath")
+            sh.operation = "MULTIPLY"
+            sh.inputs[1].default_value = [m["gain"]] * 3
+            nt.links.new(tc.outputs["Color"], sh.inputs[0])
+            shade = sh.outputs["Vector"]
         tn = nt.nodes.new("ShaderNodeTexImage")
         tn.image = load_image(m["normal_tile"], True)
         nt.links.new(mp.outputs["Vector"], tn.inputs["Vector"])
@@ -74,9 +81,85 @@ def make_material(m):
     else:
         inp(bsdf, "Base Color").default_value = rgb + [1.0]
         inp(bsdf, "Emission Color", "Emission").default_value = rgb + [1.0]
+    decals = []
+    for d in m.get("decals") or []:
+        if base is None:
+            c = nt.nodes.new("ShaderNodeRGB")
+            c.outputs[0].default_value = rgb + [1.0]
+            base = c.outputs[0]
+        base, mapping, tex = add_decal(nt, d, base, shade)
+        decals.append((d, mapping, tex))
+    if base is not None:
+        nt.links.new(base, inp(bsdf, "Base Color"))
+        nt.links.new(base, inp(bsdf, "Emission Color", "Emission"))
     target = nt.nodes.new("ShaderNodeTexImage")       # the bake target: the active, unlinked image node
     target.name = "toile_bake_target"
-    return mat, target, ([tc, tn] if m.get("fabric") else [])
+    return mat, target, ([tc, tn] if m.get("fabric") else []), decals
+
+
+def add_decal(nt, d, base, shade):
+    """Decal `d` printed over the colour socket `base`: base + (image x weave shade - base) x alpha x opacity. Returns
+    the new colour socket and the mapping / image nodes, filled in by `place_decal` once the atlas scale is known."""
+    uvn = nt.nodes.new("ShaderNodeUVMap")
+    uvn.uv_map = "Fabric"
+    mp = nt.nodes.new("ShaderNodeMapping")
+    mp.vector_type = "TEXTURE"                        # inverse transform: pattern -> image
+    nt.links.new(uvn.outputs["UV"], mp.inputs["Vector"])
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.extension = "CLIP"                            # transparent outside the image
+    nt.links.new(mp.outputs["Vector"], tex.inputs["Vector"])
+
+    def vmath(op, a, b):
+        n = nt.nodes.new("ShaderNodeVectorMath")
+        n.operation = op
+        nt.links.new(a, n.inputs[0])
+        nt.links.new(b, n.inputs["Scale"] if op == "SCALE" else n.inputs[1])
+        return n.outputs["Vector"]
+
+    ink = vmath("MULTIPLY", tex.outputs["Color"], shade) if shade is not None else tex.outputs["Color"]
+    al = nt.nodes.new("ShaderNodeMath")
+    al.operation = "MULTIPLY"
+    al.inputs[1].default_value = d["opacity"]
+    nt.links.new(tex.outputs["Alpha"], al.inputs[0])
+    return vmath("ADD", base, vmath("SCALE", vmath("SUBTRACT", ink, base), al.outputs["Value"])), mp, tex
+
+
+def place_decal(d, mapping, tex, texels_per_cm, cache):
+    """The decal's image prefiltered to the atlas texel size, with a transparent border (soft edges, nothing wraps
+    round), and its placement: centre (x, y), size w x h (pattern cm), turned by rot degrees, flip = mirrored."""
+    src = bpy.data.images.load(d["path"], check_existing=True)
+    W, H = src.size
+    if not W or not H:
+        raise RuntimeError(f"cannot read the decal image {d['path']}")
+    sigma = [round(0.5 * n / cm / texels_per_cm, 1) for n, cm in ((W, d["w"]), (H, d["h"]))]
+    sigma = [s if s >= 0.5 else 0.0 for s in sigma]
+    pad = int(np.ceil(3 * max(sigma))) + 2
+    key = (d["path"], *sigma)
+    if key not in cache:
+        px = np.empty(W * H * 4, np.float32)
+        src.pixels.foreach_get(px)
+        px = px.reshape(H, W, 4)
+        a = px[..., 3:]
+        out = np.pad(np.concatenate([px[..., :3] * a, a], -1), ((pad, pad), (pad, pad), (0, 0)))   # premultiplied
+        if max(sigma) > 0:
+            h, w = out.shape[:2]
+            fy, fx = np.fft.fftfreq(h)[:, None], np.fft.rfftfreq(w)[None, :]
+            g = np.exp(-2 * np.pi ** 2 * ((sigma[0] * fx) ** 2 + (sigma[1] * fy) ** 2))
+            for c in range(4):
+                out[..., c] = np.fft.irfft2(np.fft.rfft2(out[..., c]) * g, s=(h, w))
+        a = out[..., 3:]
+        out[..., :3] = np.where(a > 1e-3, out[..., :3] / np.maximum(a, 1e-3), 0)
+        img = bpy.data.images.new("decal", out.shape[1], out.shape[0], alpha=True)
+        img.pixels.foreach_set(np.clip(out, 0, 1).astype(np.float32).ravel())
+        cache[key] = img
+    tex.image = cache[key]
+    sx = d["w"] / 100.0 * (W + 2 * pad) / W * (-1 if d["flip"] else 1)
+    sy = d["h"] / 100.0 * (H + 2 * pad) / H
+    r = np.radians(d["rot"])
+    c, s = np.cos(r), np.sin(r)
+    mapping.inputs["Location"].default_value = (d["x"] / 100.0 - (c * sx - s * sy) / 2, d["y"] / 100.0 - (s * sx + c * sy) / 2, 0)
+    mapping.inputs["Rotation"].default_value = (0, 0, r)
+    mapping.inputs["Scale"].default_value = (sx, sy, 1)
 
 
 def prefiltered(img, sigma):
@@ -157,9 +240,10 @@ def main():
     me.uv_layers.active = atlas
     atlas.active_render = True
 
-    targets, tiles = [], []
+    targets, tiles, decals = [], [], []
     for m in meta["materials"]:
-        mat, target, tile_nodes = make_material(m)
+        mat, target, tile_nodes, decal_nodes = make_material(m)
+        decals += decal_nodes
         me.materials.append(mat)
         targets.append((mat, target))
         tiles.append(tile_nodes)
@@ -189,6 +273,9 @@ def main():
                 if key not in blurred:
                     blurred[key] = prefiltered(node.image, sigma)
                 node.image = blurred[key]
+    cache = {}
+    for dec in decals:
+        place_decal(*dec, texels_per_cm, cache)
     timing["prefilter"] = round(time.perf_counter() - t_pre, 2)
 
     # bake

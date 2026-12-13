@@ -185,10 +185,11 @@ window.addEventListener('error', (e) => {
   </div>
   <div class="tab" id="tab-retopo" hidden>
     <h2>Game topology</h2>
-    <div class="row"><span class="mut" style="flex:0 0 56px">Topology</span>
-      <select id="rt-topo" style="flex:1;min-width:0"><option value="quad">Quad planes (retopo on the flat pieces)</option><option value="tri">Triangles (= the sim mesh)</option></select></div>
-    <div class="sl"><div class="sl-h"><span>Game mesh size</span><span class="mono" id="rt-spval">2.5 cm</span></div>
-      <input type="range" id="rt-sp" min="1.5" max="5" step="0.1" value="2.5"></div>
+    <div class="row"><span class="mut" style="flex:0 0 56px" title="the topology of every piece left on 'default' in its ⚙ menu (pattern view)">Default</span>
+      <select id="rt-topo" style="flex:1;min-width:0"><option value="quad">Quad planes (retopo on the flat pieces)</option><option value="body" title="the body's own quads (SOMA, made for animation) under the cloth, moved onto the drape: for tight garments (leggings, sports bra). Needs the drape (Simulate); the mesh sizes do not apply">Body topology (SOMA quads under the cloth)</option><option value="tri">Triangles (= the sim mesh, all pieces)</option></select></div>
+    <div class="sl" title="multiplies the mesh size of every quad planes piece (2.5 cm, or the size set in its ⚙ menu)"><div class="sl-h"><span>Mesh scale</span><span class="mono" id="rt-scaleval">×1.00 · 2.5 cm</span></div>
+      <input type="range" id="rt-scale" min="0.5" max="2" step="0.05" value="1"></div>
+    <div class="mut small">⚙ on each piece (pattern view): its own topology, size and resolution</div>
     <div class="row"><label><input type="checkbox" id="rt-flat" checked> Flat layout (2D view, coloured by patch)</label></div>
     <div class="row"><span class="mut" style="flex:0 0 56px">3D view</span>
       <select id="rt-view" style="flex:1;min-width:0"><option value="off">off</option><option value="wire">wireframe on the cloth</option>
@@ -231,8 +232,20 @@ window.addEventListener('error', (e) => {
       shift-click for the whole garment).</div>
     <div class="row"><button id="mt-fillall" class="small">Fill all pieces</button><button id="mt-clear" class="small ghost">Clear all</button></div>
 
+    <h2>Decals</h2>
+    <div id="mt-dlib" class="dlib"></div>
+    <div id="mt-dhint" class="mut small"></div>
+    <div id="mt-dlist" class="dlist"></div>
+    <div id="mt-dedit" hidden>
+      <div class="row"><span class="mut small">width</span><input type="number" id="mt-dw" min="0.5" max="300" step="0.5" style="flex:1;width:0;min-width:0" title="width on the fabric (cm)">
+        <span class="mut small">turn</span><input type="number" id="mt-drot" step="5" style="flex:1;width:0;min-width:0" title="rotation (degrees, counterclockwise)">
+        <span class="mut small">opacity</span><input type="number" id="mt-dop" min="0" max="100" step="5" style="flex:1;width:0;min-width:0" title="opacity (%)"></div>
+      <div class="row"><label><input type="checkbox" id="mt-dflip"> mirrored</label><button id="mt-ddel" class="small ghost" title="remove this decal (Delete key)">Remove</button></div>
+      <div class="mut small">In the pattern: drag to move (also onto another piece), corners to resize, the knob to turn (Shift: 15° steps).</div>
+    </div>
+
     <h2>Bake</h2>
-    <div class="mut small">Blender packs the pieces into one texture (UV atlas) and bakes their colour, normal and roughness:
+    <div class="mut small">Blender packs the pieces into one texture (UV atlas) and bakes their colour (with the decals), normal and roughness:
       the 3D view shows it and the export uses it.</div>
     <div class="row"><select id="mt-bsize" style="flex:0 0 90px;width:90px" title="atlas size (pixels)"><option value="1024">1024</option><option value="2048" selected>2048</option><option value="4096">4096</option></select>
       <button id="mt-bake" style="flex:1">Bake textures</button></div>
@@ -252,10 +265,10 @@ window.addEventListener('error', (e) => {
 
     <h2>Content</h2>
     <div class="row"><span class="mut" style="flex:0 0 64px">Garments</span>
-      <select id="ex-mesh" style="flex:1"><option value="game">Game mesh (quads, Retopo size)</option><option value="sim">Simulation mesh (triangles)</option></select></div>
+      <select id="ex-mesh" style="flex:1"><option value="game" title="the game mesh of the Retopo tab: quad planes at its size, or the body topology when that is picked there">Game mesh (quads, as in the Retopo tab)</option><option value="sim">Simulation mesh (triangles)</option></select></div>
     <div class="row"><label><input type="checkbox" id="ex-body" checked> body</label>
       <label title="remove the body under the clothes (needs the game mesh skinned in the Retopo tab)"><input type="checkbox" id="ex-hide" checked> cut under the clothes</label></div>
-    <div class="row"><label title="start from the job's export/Character.blend of somax-char: textured LOD0, eyes, hair, skeleton and its clips (else the body is rebuilt untextured)"><input type="checkbox" id="ex-base" checked> somax-char character (textures, eyes, hair)</label>
+    <div class="row"><label title="start from the job's export/*.blend of somax-char: textured LOD0, eyes, hair, skeleton and its clips (else the body is rebuilt untextured)"><input type="checkbox" id="ex-base" checked> somax-char character (textures, eyes, hair)</label>
       <label title="also keep the LOD1 and LOD2 bodies (not cut under the clothes)"><input type="checkbox" id="ex-lods"> LOD1/2</label></div>
     <div class="row"><label><input type="checkbox" id="ex-rig" checked> rig (armature + skin weights)</label></div>
     <div class="row"><span class="mut" style="flex:0 0 64px">Animation</span>

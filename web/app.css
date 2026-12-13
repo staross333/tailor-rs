@@ -47,6 +47,38 @@ html[data-theme=dark] {
   position:absolute; pointer-events:none; background:var(--tip-bg); color:var(--fg); border:1.5px solid var(--ink); border-radius:6px;
   box-shadow:var(--sh-sm); padding:5px 8px; font-size:12px; line-height:1.45; z-index:5; white-space:nowrap;
 }
+/* decals (Material tab) */
+.pat-decal { pointer-events:none; }
+.pat-svg.picking .pat-decal { pointer-events:auto; cursor:move; }
+.pat-svg.placing .pat-piece, .pat-svg.placing .pat-decal { cursor:crosshair; }
+.pat-dframe { fill:none; stroke:#ff9f43; stroke-width:1.5; pointer-events:none; }
+.pat-dh { fill:var(--surface-2); stroke:#ff9f43; stroke-width:2; cursor:nwse-resize; }
+.pat-dh.rot { cursor:grab; }
+.dlib { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0; }
+.dlib .dcl { width:72px; height:50px; padding:0; border-radius:7px; box-shadow:none; border:1.5px solid var(--ink); background-color:var(--surface-2) !important; background-position:center; background-size:contain; background-repeat:no-repeat; }
+.dlib .dcl.on { outline:3px solid var(--hl); outline-offset:2px; }
+.dlist { display:flex; flex-direction:column; gap:4px; margin:6px 0; }
+.dlist button { text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.dlist button.on { background:var(--hl-soft) !important; }
+/* per piece game mesh settings (Retopo tab): gear on each piece, floating menu */
+.pat-gear { cursor:pointer; }
+.pat-gear circle { fill:var(--surface-2); stroke:var(--ink); stroke-width:1.2; opacity:.9; }
+.pat-gear text { fill:var(--fg); font-size:13px; pointer-events:none; }
+.pat-gear:hover circle { stroke-width:2; opacity:1; }
+.pat-gear.lit circle { fill:#ff9f43; }
+.pat-gear.lit text { fill:#111; }
+.rt-pmenu {
+  position:absolute; z-index:6; width:250px; background:var(--tip-bg); color:var(--fg); border:1.5px solid var(--ink); border-radius:8px;
+  box-shadow:var(--sh-sm); padding:6px 9px 8px; font-size:12px;
+}
+.rt-pmenu .hd { display:flex; align-items:center; gap:6px; margin-bottom:4px; cursor:move; user-select:none; }
+.rt-pmenu .hd b { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.rt-pmenu .hd button { padding:0 6px; line-height:18px; }
+.rt-pmenu .sl { margin:4px 0; }
+.rt-pmenu .sl.off { opacity:.45; }
+.rt-pmenu select { width:100%; }
+.rt-pmenu .hint { line-height:1.3; margin-top:4px; }
+.rt-pmenu .ft { display:flex; gap:6px; align-items:center; margin-top:6px; }
 
 
 /* ---------- side panel: legend, measurements table ---------- */

@@ -11,7 +11,7 @@ const SETTINGS = [
   'mesh-sp', 'mesh-style', 'mesh-auto',
   'sim-sub', 'sim-auto', 'sim-bend', 'sim-fric', 'sim-grav', 'sim-slow', 'sim-self', 'sim-gpu',
   'rec-sec',
-  'rt-topo', 'rt-sp', 'rt-flat', 'rt-view', 'rt-fullskin', 'rt-lo', 'rt-hi', 'rt-maxd', 'rt-wcol', 'rt-hidebody', 'rt-hidem', 'rt-clip', 'rt-inplace',
+  'rt-topo', 'rt-scale', 'rt-flat', 'rt-view', 'rt-fullskin', 'rt-lo', 'rt-hi', 'rt-maxd', 'rt-wcol', 'rt-hidebody', 'rt-hidem', 'rt-clip', 'rt-inplace',
   'ex-mesh', 'ex-body', 'ex-hide', 'ex-base', 'ex-lods', 'ex-rig', 'ex-clip', 'ex-inplace', 'ex-cloth', 'ex-path',
 ];
 const CLIP_COPIES = ['rt-clip', 'ex-clip'];       // filled from the Animation clip list on demand
@@ -74,6 +74,7 @@ function snapshot() {
     garments: P.ctx.Garments.snapshot(),
     materials: P.ctx.Materials.snapshot(),
     animation: { clip: $('clip').value, in_place: $('inplace').checked },
+    retopo: P.ctx.Retopo.snapshot(),          // per piece game mesh settings (Retopo tab, pattern view menus)
     settings,
   };
 }
@@ -169,6 +170,9 @@ async function open(name) {
       }
     }
     const s = p.settings || {};
+    // older projects: a game mesh size in cm (2.5 = scale 1)
+    if (s['rt-scale'] == null && s['rt-sp'] != null) s['rt-scale'] = Math.min(2, Math.max(0.5, +s['rt-sp'] / 2.5)).toFixed(2);
+    P.ctx.Retopo.restore(p.retopo);
     for (const id of SETTINGS) if (id !== 'ex-path') setValue(id, s[id]);
     P.ctx.Materials.restore(p.materials);
     await P.ctx.Garments.restore(p.garments);
