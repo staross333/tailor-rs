@@ -69,6 +69,7 @@ from pydantic import BaseModel
 import tailor_rs
 
 from . import debug as debug_mod
+from . import guard
 from . import projects
 from . import soma_io
 from . import specs
@@ -86,6 +87,9 @@ async def _sync_specs(request: Request, call_next):
         with _build_lock:
             _build_cache.clear()
     return await call_next(request)
+
+
+app.add_middleware(guard.LocalOnly)     # added last = runs first
 
 # ------------------------------------------------------------------------------------------------ caches
 _lock = threading.RLock()
@@ -176,6 +180,7 @@ def info():
         "python": platform.python_version(),
         "jobs": soma_io.list_jobs(),
         "somax": soma_io.somax_info(),
+        "debug": debug_mod.ENABLED,
     }
 
 
@@ -1620,7 +1625,8 @@ def bake_png(bid: str, kind: str):
 
 
 # ------------------------------------------------------------------------------------------------ debug API (curl)
-debug_mod.install(app, _workers, __name__)
+if debug_mod.ENABLED:
+    debug_mod.install(app, _workers, __name__)
 
 # ------------------------------------------------------------------------------------------------ agent API (scripts/garment.py)
 from . import agent as agent_mod  # noqa: E402

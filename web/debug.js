@@ -126,7 +126,10 @@ async function run(m) {
   }
 }
 
-// ---------- connection ----------
+// ---------- connection (only when the server runs with TOILE_DEBUG=1) ----------
+async function start() {
+  try { if ((await (await fetch('/api/info')).json()).debug) connect(); } catch { /* server down: the app reports it */ }
+}
 function connect() {
   ws = new WebSocket(`ws://${location.host}/ws/debug`);
   ws.onopen = () => ws.send(JSON.stringify({ hello: { url: location.href, ua: navigator.userAgent, focused: document.hasFocus() } }));
@@ -146,6 +149,6 @@ window.addEventListener('focus', focus);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) focus(); });
 
 export const Debug = {
-  init(ctx) { T = ctx; window.tailorDebug = { T, logs, uiState }; connect(); },
+  init(ctx) { T = ctx; window.tailorDebug = { T, logs, uiState }; start(); },
   log: push,
 };

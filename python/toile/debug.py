@@ -1,5 +1,6 @@
 """Debug bridge: dev tools that look into the running app (the open page and the simulation sessions), for remote
-debugging (curl). Localhost only (the server binds 127.0.0.1; requests from elsewhere are refused anyway).
+debugging (curl). Off unless the server is started with TOILE_DEBUG=1: it runs any code it is sent. Localhost only (the
+server binds 127.0.0.1; requests from elsewhere are refused anyway).
 
 The page (web/debug.js) keeps a websocket /ws/debug open; requests to a page go to the one that had focus last
 (or ?page=<id>). Screenshots and dumps are written to <repo>/debug/.
@@ -34,6 +35,7 @@ from fastapi import HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import PlainTextResponse
 
 DEBUG_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "debug"))
+ENABLED = os.environ.get("TOILE_DEBUG") == "1"
 TIMEOUT = 30.0
 LOCAL = {"127.0.0.1", "::1", "localhost"}
 

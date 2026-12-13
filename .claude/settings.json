@@ -1,5 +1,0 @@
-{ "permissions": { "allow": [
-  "Bash(.venv/Scripts/python.exe scripts/garment.py:*)",
-  "Read(debug/agent/**)", "Edit(data/garments/**)", "Write(data/garments/**)" ] 
-}
-}

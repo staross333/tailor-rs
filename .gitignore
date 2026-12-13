@@ -7,8 +7,10 @@ __pycache__/
 *.pyd
 *.pyc
 
-# local dev output
+# local dev output, notes and tool settings
 /debug/
+/PLAN.md
+/.claude/
 
 # projects saved by the app (Tailor tab > Projects)
 /jobs/

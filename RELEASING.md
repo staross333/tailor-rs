@@ -15,6 +15,8 @@ runtime/                  embeddable CPython 3.11 + site-packages (tailor_rs, nu
 python/toile/             the server
 web/                      the UI
 tests/fixtures/patterns, tests/fixtures/garments   presets the server reads at runtime
+data/garments, data/decals                         JSON garments and decal images
+docs/, README.md, GARMENTS.md, LICENSE, NOTICE
 ```
 
 Local build (same script):
@@ -27,14 +29,10 @@ powershell -ExecutionPolicy Bypass -File scripts\package_windows.ps1 -Version 0.
 Checklist per release: bump `version` in `Cargo.toml` (`[workspace.package]`) and `crates/tailor-py/pyproject.toml`
 to the tag's version, commit, `git tag vX.Y.Z`, `git push origin vX.Y.Z`.
 
-## Open before a first public release
+## Known limits
 
 - **somax-char runtime dependency.** The app reads characters from a somax-char checkout (`jobs/`), plus its BVH loader
-  (`scripts/anim_bvh.py`) and clips (`data/anims/*.bvh`); its folder can now be set in the page (Tailor tab, path
-  under the body list). The zip still needs a somax-char checkout: either bundle the loader + clips, or document it as a requirement.
-- **License.** No `LICENSE` yet (the packaging script copies one if present). three.js (`web/vendor/three`) is MIT.
-  Check the SOMA / SOMA-X body model terms before publishing `crates/tailor-body/data/soma_landmarks.json` and the
-  fixtures derived from it.
+  (`scripts/anim_bvh.py`) and clips (`data/anims/*.bvh`). Documented as a requirement in the README.
 - **Repo weight.** `tests/fixtures/sim/*.bin` = ~12.5 MB of test data (fine as is; Git LFS is an option).
 - **Rename leftovers (on purpose):** crates `tailor-*`, Python module `tailor_rs`, wheel `tailor-rs`, localStorage key
   `tailor-theme`, the "tailor" tab. Internal; not shown to users except the tab name, which is the function.

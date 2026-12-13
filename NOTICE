@@ -1,0 +1,21 @@
+Toile
+Copyright 2026 staross333
+
+This project is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It includes:
+
+- three.js, MIT: the web viewer (web/vendor/three, with its own LICENSE).
+- Landmark vertex indices for the mesh of SOMA-X (NVIDIA, Apache-2.0,
+  https://github.com/NVlabs/SOMA-X) in crates/tailor-body/data/soma_landmarks.json.
+  The body model itself is not included.
+
+It uses, but does not include:
+
+- somax-char, Apache-2.0: the characters and the animation loader (https://github.com/staross333/somax-char).
+- Blender (Blender Foundation), GPL: runs the export and texture bake scripts.
+
+The Windows release zip also contains CPython and Python packages (numpy, fastapi, uvicorn and their
+dependencies), each under its own licence (see runtime/).
+
+The sample decal in data/decals was generated with ChatGPT and is not covered by this project's licence.

@@ -60,8 +60,10 @@ foreach ($d in @("patterns", "garments")) {
     New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
     Copy-Item -Recurse "tests\fixtures\$d" $dst
 }
-Copy-Item "README.md" $stage
-if (Test-Path "LICENSE") { Copy-Item "LICENSE" $stage }
+New-Item -ItemType Directory -Force (Join-Path $stage "data") | Out-Null
+foreach ($d in @("garments", "decals")) { Copy-Item -Recurse "data\$d" (Join-Path $stage "data\$d") }
+Copy-Item -Recurse "docs" (Join-Path $stage "docs")
+foreach ($f in @("README.md", "GARMENTS.md", "LICENSE", "NOTICE")) { Copy-Item $f $stage }
 
 # 5. launcher
 $bat = @'
@@ -80,8 +82,8 @@ pause
 '@
 Set-Content -Path (Join-Path $stage "Toile.bat") -Encoding ascii -Value $bat
 
-# 6. smoke test: the packaged interpreter imports the app and the native module
-& (Join-Path $runtime "python.exe") -c "import tailor_rs, toile.server; print('package ok, tailor_rs', tailor_rs.version())"
+# 6. smoke test: the packaged interpreter imports the app and the native module, and finds the data files
+& (Join-Path $runtime "python.exe") -B -c "import os, tailor_rs, toile.server as s, toile.specs as g, toile.decals as d; assert os.listdir(g.GARMENT_DIR) and d.names(); print('package ok, tailor_rs', tailor_rs.version())"
 if ($LASTEXITCODE -ne 0) { throw "smoke test of the packaged runtime failed" }
 
 # 7. zip (tar = bsdtar, ships with Windows 10+; Compress-Archive of PowerShell 5.1 writes backslash entry names)
